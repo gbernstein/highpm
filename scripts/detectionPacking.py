@@ -30,7 +30,7 @@ Output
     Read by the PM code (pm_setup.PM_COLUMNS):
     XI, ETA (deg)            positions for linking and fitting
     MJD                      epochs, seasons, monthly thinning
-    PAR_XI, PAR_ETA (AU)     parallax factors, recomputed here about ra0/dec0
+    PAR_XI, PAR_ETA (AU)     parallax factors at each detection's (XI, ETA), recomputed here
     BEST_RA_ERR, BEST_DEC_ERR (arcsec), BEST_RA_DEC_CORR
                              total GPR + ERRWIN covariance in (xi, eta), replaced here
     DXI_DCOLOR, DETA_DCOLOR  colour term (deg/mag)
@@ -58,7 +58,6 @@ from glob import glob
 
 import fitsio
 import numpy as np
-import numpy.lib.recfunctions as rfn
 from astropy.table import Table
 
 # Ensure project root is importable when running this script directly
@@ -68,6 +67,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
 from highpm.detection_packaging import (
+    append_columns,
     concatenate_detections,
     exposure_radec,
     get_exposures_near_healpix,
@@ -76,11 +76,11 @@ from highpm.detection_packaging import (
     parallax_factors,
     rotate_covariances_to_healpix_frame,
 )
-from highpm.gnomonic_converter import projectGnomonic
+from highpm.gnomonic_converter import gnomonic_plate2sky, projectGnomonic
 
 
 def _self_test():
-    """Check both exposure-table schemas and the parallax-factor sign."""
+    """Check both exposure-table schemas and the parallax factors."""
     fits_like = Table({"expnum": [1, 2], "ra": [10.0, 20.0], "dec": [-30.0, -40.0]})
     hdf5_like = Table({"expnum": [1, 2], "pole": [[10.0, -30.0], [20.0, -40.0]]})
     for t in (fits_like, hdf5_like):
@@ -89,10 +89,42 @@ def _self_test():
 
     # Observatory along +x: zero shift at (0, 0); +1 in xi at (90, 0).
     par_tab = Table({"expnum": [7, 3], "obsicrs": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]})
-    px, pe = parallax_factors(par_tab, np.array([7, 7, 3]), 0.0, 0.0)
+    px, pe = parallax_factors(par_tab, np.array([7, 7, 3]), 0.0, 0.0, 0.0, 0.0)
     assert np.allclose(px, [0.0, 0.0, 0.0]) and np.allclose(pe, [0.0, 0.0, -1.0])
-    px, pe = parallax_factors(par_tab, np.array([7]), 90.0, 0.0)
+    px, pe = parallax_factors(par_tab, np.array([7]), 90.0, 0.0, 0.0, 0.0)
     assert np.allclose(px, [1.0]) and np.allclose(pe, [0.0])
+
+    # Off-center factors match a finite parallax step through the projection,
+    # over many declinations and across RA = 0.
+    rng = np.random.default_rng(0)
+    n, h, ra0 = 200, 1e-6, 359.5
+    exps = np.arange(n)
+    for dec0 in (0.0, 30.0, -30.0, -60.0, -75.0, -85.0, 85.0):
+        xi, eta = rng.uniform(-1.1, 1.1, (2, n))
+        obs = rng.normal(size=(n, 3))
+        obs /= np.linalg.norm(obs, axis=1, keepdims=True)
+        tab = Table({"expnum": exps, "obsicrs": obs})
+        px, pe = parallax_factors(tab, exps, ra0, dec0, xi, eta)
+
+        ra, dec = np.radians(gnomonic_plate2sky(xi, eta, ra0, dec0))
+        s = np.stack([np.cos(ra) * np.cos(dec), np.sin(ra) * np.cos(dec), np.sin(dec)], axis=1)
+
+        def shifted(parallax):
+            v = s - parallax * obs
+            r = np.degrees(np.arctan2(v[:, 1], v[:, 0]))
+            d = np.degrees(np.arcsin(v[:, 2] / np.linalg.norm(v, axis=1)))
+            return np.stack(projectGnomonic(r, d, np.zeros(n), np.zeros(n), ra0, dec0)[:2], 1)
+
+        truth = np.radians(shifted(h) - shifted(-h)) / (2 * h)
+        assert np.allclose(px, truth[:, 0], rtol=0, atol=1e-6), dec0
+        assert np.allclose(pe, truth[:, 1], rtol=0, atol=1e-6), dec0
+        center_px, _ = parallax_factors(tab, exps, ra0, dec0, 0.0, 0.0)
+        assert np.abs(px - center_px).max() > 1e-3, dec0  # off-center matters
+
+        # (Nstar, 1) inputs give the (Nstar, Nexp) grid the fakes use.
+        grid, _ = parallax_factors(tab, exps, ra0, dec0, xi[:3, None], eta[:3, None])
+        assert grid.shape == (3, n)
+        assert np.isclose(grid[1, 1], px[1])
     print("self-test ok: ra/dec schemas and parallax factors")
 
 
@@ -204,11 +236,6 @@ if __name__ == "__main__":
 
     detections = rotate_covariances_to_healpix_frame(detections, ra0, dec0)
 
-    # Replace positionCorrection's GPR-frame parallax factors.
-    detections["PAR_XI"], detections["PAR_ETA"] = parallax_factors(
-        exposure_table, detections["EXPNUM"], ra0, dec0
-    )
-
     xi, eta, dxi, deta = projectGnomonic(
         detections["BEST_RA"],
         detections["BEST_DEC"],
@@ -218,8 +245,13 @@ if __name__ == "__main__":
         dec0,
     )
 
-    detections = rfn.append_fields(
-        base=detections,
+    # Replace positionCorrection's GPR-frame parallax factors.
+    detections["PAR_XI"], detections["PAR_ETA"] = parallax_factors(
+        exposure_table, detections["EXPNUM"], ra0, dec0, xi, eta
+    )
+
+    detections = append_columns(
+        detections,
         names=["ID", "XI", "ETA", "DXI_DCOLOR", "DETA_DCOLOR"],
         data=[np.arange(len(detections), dtype="i8"), xi, eta, dxi, deta],
         dtypes=[
@@ -229,8 +261,6 @@ if __name__ == "__main__":
             np.dtype("f8"),
             np.dtype("f8"),
         ],
-        usemask=False,
-        asrecarray=True,
     )
 
     hdr = {"ra0": ra0, "dec0": dec0, "nside": args.nside, "subside": args.subside}

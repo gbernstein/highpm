@@ -13,11 +13,11 @@ from astropy.table import Table
 from highpm.gnomonic_converter import gnomonicJacobian
 
 
-def parallax_factors(tab, expnum, ra0, dec0):
-    """Parallax factors about a tangent point.
+def parallax_factors(tab, expnum, ra0, dec0, xi, eta):
+    """Exact first-order shift of gnomonic (xi, eta) per unit parallax.
 
-    Minus the observatory ICRS position projected onto the (xi, eta) basis at
-    (ra0, dec0); same convention as position_correction.sky2bestSky.
+    A star along unit vector s appears along s - parallax * obs; at the tangent
+    point this reduces to position_correction.sky2bestSky's -obs . (e_xi, e_eta).
 
     Parameters
     ----------
@@ -27,11 +27,14 @@ def parallax_factors(tab, expnum, ra0, dec0):
         Per-detection exposure number; every value must be in `tab`.
     ra0, dec0 : float
         Tangent point, deg.
+    xi, eta : array of float
+        Star position, deg; broadcast against `expnum`, so (Nstar, 1) gives an
+        (Nstar, Nexp) grid.
 
     Returns
     -------
     par_xi, par_eta : np.ndarray
-        Per-detection parallax factors, AU.
+        Parallax factors, AU.
     """
     col = {c.lower(): c for c in tab.colnames}
     tab_expnum = np.array(tab[col["expnum"]], dtype="i8")
@@ -44,7 +47,40 @@ def parallax_factors(tab, expnum, ra0, dec0):
     e_eta = np.array(
         [-np.cos(ra0) * np.sin(dec0), -np.sin(ra0) * np.sin(dec0), np.cos(dec0)]
     )
-    return -obs[idx] @ e_xi, -obs[idx] @ e_eta
+    e_r = np.array(
+        [np.cos(ra0) * np.cos(dec0), np.sin(ra0) * np.cos(dec0), np.sin(dec0)]
+    )
+    x, y = np.radians(xi), np.radians(eta)
+    sec_c = np.sqrt(1.0 + x**2 + y**2)
+    obs_r = obs[idx] @ e_r
+    return (x * obs_r - obs[idx] @ e_xi) * sec_c, (y * obs_r - obs[idx] @ e_eta) * sec_c
+
+
+def append_columns(arr, names, data, dtypes):
+    """Fast rfn.append_fields(..., usemask=False, asrecarray=True).
+
+    rfn builds a tuple per row (hours on ~100M-row pixels); this copies
+    field by field into a preallocated array.
+
+    Parameters
+    ----------
+    arr : np.ndarray
+        Structured array.
+    names : list of str
+    data : list of array or scalar
+        Broadcast to len(arr).
+    dtypes : list of np.dtype
+
+    Returns
+    -------
+    out : np.recarray
+    """
+    out = np.empty(len(arr), dtype=arr.dtype.descr + list(zip(names, dtypes)))
+    for name in arr.dtype.names:
+        out[name] = arr[name]
+    for name, col in zip(names, data):
+        out[name] = col
+    return out.view(np.recarray)
 
 
 def concatenate_detections(detection_files, row_filter=None):
@@ -74,17 +110,11 @@ def concatenate_detections(detection_files, row_filter=None):
             if len(data) == 0:
                 continue
         expnum = int(os.path.basename(file).split(".")[0][-8:])
-        data = rfn.append_fields(
-            base=data,
+        data = append_columns(
+            data,
             names=["EXPNUM", "GPR_RA0", "GPR_DEC0"],
-            data=[
-                np.full(len(data), expnum, dtype="i8"),
-                np.full(len(data), header["RA0"], dtype="f8"),
-                np.full(len(data), header["DEC0"], dtype="f8"),
-            ],
+            data=[expnum, header["RA0"], header["DEC0"]],
             dtypes=[np.dtype("i8"), np.dtype("f8"), np.dtype("f8")],
-            usemask=False,
-            asrecarray=True,
         )
         all_detections.append(data)
 
@@ -240,7 +270,9 @@ def load_exclusion_regions(filename):
 def exclusion_region_mask(ra, dec, regions):
     """Mask, True outside every exclusion ellipse.
 
-    Flat-sky test about each region's center; fine at tens-of-arcmin scales.
+    Gnomonic offsets about each region's center, so it holds for regions
+    several degrees across (LMC) and near the poles. Regions that can't reach
+    the points' bounding box are skipped.
 
     Parameters
     ----------
@@ -256,12 +288,34 @@ def exclusion_region_mask(ra, dec, regions):
     ra = np.asarray(ra, dtype=float)
     dec = np.asarray(dec, dtype=float)
     keep = np.ones(ra.shape, dtype=bool)
+    if ra.size == 0:
+        return keep
+
+    # Bounding box of the points; RA about the circular mean (survives 0/360).
+    ra_mid = np.degrees(np.angle(np.mean(np.exp(1j * np.radians(ra)))))
+    dra = (ra - ra_mid + 180.0) % 360.0 - 180.0
+    dra_lo, dra_hi = dra.min(), dra.max()
+    dec_lo, dec_hi = dec.min(), dec.max()
 
     for region in regions:
+        # Skip regions that can't reach the box.
+        reach = region["major_arcmin"] / 60.0 / 2.0
+        if region["dec"] + reach < dec_lo or region["dec"] - reach > dec_hi:
+            continue
+        cosdec = max(np.cos(np.radians(max(abs(dec_lo), abs(dec_hi)) + reach)), 1e-3)
+        r_dra = (region["ra"] - ra_mid + 180.0) % 360.0 - 180.0
+        if r_dra + reach / cosdec < dra_lo or r_dra - reach / cosdec > dra_hi:
+            continue
+
         r_ra, r_dec = region["ra"], region["dec"]
 
-        east = (ra - r_ra) * np.cos(np.radians(r_dec))
-        north = dec - r_dec
+        # Gnomonic (east, north) about the region center, deg.
+        dra = np.radians(ra - r_ra)
+        d0, d = np.radians(r_dec), np.radians(dec)
+        cos_c = np.sin(d0) * np.sin(d) + np.cos(d0) * np.cos(d) * np.cos(dra)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            east = np.degrees(np.cos(d) * np.sin(dra) / cos_c)
+            north = np.degrees((np.cos(d0) * np.sin(d) - np.sin(d0) * np.cos(d) * np.cos(dra)) / cos_c)
 
         pa = np.radians(region["pa_deg"])
         along_major = north * np.cos(pa) + east * np.sin(pa)
@@ -270,7 +324,9 @@ def exclusion_region_mask(ra, dec, regions):
         a = region["major_arcmin"] / 60.0 / 2.0
         b = region["minor_arcmin"] / 60.0 / 2.0
 
-        keep &= (along_major / a) ** 2 + (along_minor / b) ** 2 > 1.0
+        with np.errstate(invalid="ignore"):
+            inside = (along_major / a) ** 2 + (along_minor / b) ** 2 <= 1.0
+        keep &= ~(inside & (cos_c > 0))  # cos_c <= 0: far hemisphere, never inside
 
     return keep
 
@@ -402,7 +458,7 @@ def _demo_rotate_covariances_to_healpix_frame():
 
 
 def _demo_exclusion_region_mask():
-    """Self-check: region center masked, points outside kept."""
+    """Self-check: center masked, far regions skipped, RA wrap, large polar region."""
     region = {
         "ra": 13.722694016,
         "dec": -37.684213445,
@@ -413,6 +469,23 @@ def _demo_exclusion_region_mask():
     ra = np.array([region["ra"], region["ra"], region["ra"] + 5.0])
     dec = np.array([region["dec"], region["dec"] + 1.0, region["dec"]])
     keep = exclusion_region_mask(ra, dec, [region])
+    assert list(keep) == [False, True, True], keep
+
+    far = dict(region, ra=200.0, dec=10.0)
+    assert list(exclusion_region_mask(ra, dec, [far, region])) == list(keep)
+    wrap = dict(region, ra=0.05, dec=0.0, pa_deg=90.0)
+    keep = exclusion_region_mask(np.array([359.95, 0.15, 1.0]), np.zeros(3), [wrap])
+    assert list(keep) == [False, False, True], keep
+
+    # 8-deg-radius circle near the pole: 7.8 deg due east is inside, 8.2 outside
+    # (flat-sky gets this wrong); the antipode is kept.
+    big = dict(ra=80.0, dec=-70.0, major_arcmin=960.0, minor_arcmin=960.0, pa_deg=0.0)
+    d0 = np.radians(big["dec"])
+    sep = np.radians(np.array([7.8, 8.2]))
+    dec_e = np.arcsin(np.sin(d0) * np.cos(sep))
+    ra_e = big["ra"] + np.degrees(np.arctan2(np.sin(sep) * np.cos(d0),
+                                             np.cos(sep) - np.sin(d0) * np.sin(dec_e)))
+    keep = exclusion_region_mask(np.append(ra_e, 260.0), np.append(np.degrees(dec_e), 70.0), [big])
     assert list(keep) == [False, True, True], keep
     print("exclusion_region_mask self-check passed")
 

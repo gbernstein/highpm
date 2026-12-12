@@ -247,16 +247,19 @@ def generate_fake_detections(
 
     t = (unique_observations["MJD"] - reference_epoch) / 365.2425
 
-    # Healpix-frame parallax factors (AU), identical to the real detections'
-    # PAR_XI/PAR_ETA, so injected and real stars obey the same parallax model.
+    fake_stars = fitsio.read(fake_star_catalog, ext=1)
+
+    # Healpix-frame parallax factors (AU), (n_stars, n_epochs), computed as for
+    # the real detections' PAR_XI/PAR_ETA so injected and real stars obey the
+    # same parallax model.
     f_ra, f_dec = parallax_factors(
         Table.read(exposures_file),
         unique_observations["EXPNUM"],
         real_header["RA0"],
         real_header["DEC0"],
+        fake_stars["xi"][:, np.newaxis],
+        fake_stars["eta"][:, np.newaxis],
     )
-
-    fake_stars = fitsio.read(fake_star_catalog, ext=1)
 
     # import matplotlib.pyplot as plt
 
@@ -281,12 +284,12 @@ def generate_fake_detections(
     xi_detections = (
         fake_stars["xi"][:, np.newaxis]
         + np.outer(fake_stars["pm_xi"], t) / 3600
-        + fake_stars["parallax"][:, np.newaxis] * f_ra[np.newaxis, :] / 3600
+        + fake_stars["parallax"][:, np.newaxis] * f_ra / 3600
     )
     eta_detections = (
         fake_stars["eta"][:, np.newaxis]
         + np.outer(fake_stars["pm_eta"], t) / 3600
-        + fake_stars["parallax"][:, np.newaxis] * f_dec[np.newaxis, :] / 3600
+        + fake_stars["parallax"][:, np.newaxis] * f_dec / 3600
     )
     print("Shape xi_detections:", xi_detections.shape)
     print("Shape eta_detections:", eta_detections.shape)
@@ -517,12 +520,8 @@ def generate_fake_detections(
     fake_detections["MJD"] = np.repeat(
         unique_observations["MJD"][np.newaxis, :], len(fake_stars), axis=0
     )[mask]
-    fake_detections["PAR_XI"] = np.repeat(f_ra[np.newaxis, :], len(fake_stars), axis=0)[
-        mask
-    ]
-    fake_detections["PAR_ETA"] = np.repeat(
-        f_dec[np.newaxis, :], len(fake_stars), axis=0
-    )[mask]
+    fake_detections["PAR_XI"] = f_ra[mask]
+    fake_detections["PAR_ETA"] = f_dec[mask]
     fake_detections["NEW_XWIN_IMAGE"] = 0.0
     fake_detections["NEW_YWIN_IMAGE"] = 0.0
     fake_detections["BEST_RA"] = ra_detections[mask]
