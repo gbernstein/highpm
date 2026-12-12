@@ -53,14 +53,46 @@ def read_cat_data(filename):
     return cat
 
 
-def wavg_extended_class_y6a2(spread_model, spread_model_error):
-    """DES DR2 extended classifier for stars and galaxies using WAVG quantities.
+# Per-band (n1, t1, n2, t2, n3, t3) of the single-epoch classifier, fit to the DES Y6
+# Gold coadd EXT_MASH by scripts/calibrate_single_epoch_class.py.
+SINGLE_EPOCH_CLASS_PATH = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "data", "single_epoch_class.fits"
+)
+# The DES WAVG classifier's (n1, t1, n2, t2, n3, t3).
+WAVG_CLASS_PARAMS = (3.0, 0.005, 1.0, 0.003, -0.5, 0.001)
+_single_epoch_params = None
+
+
+def extended_class(spread_model, spread_model_error, params, sme_max=None):
+    """DES-style extended classifier,
+    [SM + n1 SME > t1] + [SM + n2 SME > t2] + [SM + n3 SME > t3], with
+    params = (n1, t1, n2, t2, n3, t3) (scalars or arrays matching SM). With
+    sme_max, detections with SME > sme_max are too uncertain to classify and
+    are failures (-9), which clean_cat keeps.
 
         0 : High-confidence stars
         1 : Likely stars
         2 : Likely galaxies
         3 : High-confidence galaxies
        -9 : Failures
+    """
+    n1, t1, n2, t2, n3, t3 = params
+    extend_val = ((spread_model + n1 * spread_model_error) > t1) * 1
+    extend_val += ((spread_model + n2 * spread_model_error) > t2) * 1
+    extend_val += ((spread_model + n3 * spread_model_error) > t3) * 1
+
+    extend_val[spread_model == -1] = -9
+    extend_val[(spread_model == 0) & (spread_model_error == 0)] = -9
+    extend_val[(spread_model == 1) & (spread_model_error == 1)] = -9
+    if sme_max is not None:
+        extend_val[spread_model_error > sme_max] = -9
+    return extend_val
+
+
+def wavg_extended_class_y6a2(spread_model, spread_model_error):
+    """DES DR2 extended classifier for stars and galaxies using WAVG quantities
+    (classes as in extended_class). Its thresholds assume averaged SPREAD_MODEL
+    errors; on single-epoch detections use single_epoch_extended_class.
 
     Parameters
     ----------
@@ -71,14 +103,33 @@ def wavg_extended_class_y6a2(spread_model, spread_model_error):
     -------
     extended_class    : Extended classifier output
     """
-    extend_val = ((spread_model + 3.0 * spread_model_error) > 0.005) * 1
-    extend_val += ((spread_model + 1.0 * spread_model_error) > 0.003) * 1
-    extend_val += ((spread_model - 0.5 * spread_model_error) > 0.001) * 1
+    return extended_class(spread_model, spread_model_error, WAVG_CLASS_PARAMS)
 
-    extend_val[spread_model == -1] = -9
-    extend_val[(spread_model == 0) & (spread_model_error == 0)] = -9
-    extend_val[(spread_model == 1) & (spread_model_error == 1)] = -9
-    return extend_val
+
+def single_epoch_extended_class(spread_model, spread_model_error, band):
+    """The DES extended classifier's form refit per band for single-epoch
+    detections, whose SPREADERR_MODEL is several times the WAVG one: with the
+    WAVG thresholds the +SPREADERR terms alone make faint true stars class 2.
+    Fit so single-epoch classes 0-3 reproduce the coadd EXT_MASH 0, 1, 2, 3-4
+    (scripts/calibrate_single_epoch_class.py); classes as in extended_class.
+    Detections with SPREADERR_MODEL above the band's sme_max, where coadd stars
+    and galaxies can no longer be told apart, are failures (-9) and pass
+    clean_cat, like any detection that can't be classified."""
+    global _single_epoch_params
+    if _single_epoch_params is None:
+        t = fitsio.read(SINGLE_EPOCH_CLASS_PATH)
+        _single_epoch_params = {
+            str(r["band"]).strip(): tuple(float(r[k]) for k in ("n1", "t1", "n2", "t2", "n3", "t3", "sme_max"))
+            for r in t
+        }
+    band = np.char.strip(np.asarray(band).astype(str))
+    params = np.full((7, len(band)), np.nan)
+    for b, p in _single_epoch_params.items():
+        params[:, band == b] = np.array(p)[:, None]
+    if np.any(np.isnan(params[0])):
+        # RuntimeError, not ValueError: clean_cat treats ValueError as "column missing" and skips the cut
+        raise RuntimeError(f"no single-epoch class parameters for bands {set(band[np.isnan(params[0])])}")
+    return extended_class(spread_model, spread_model_error, params[:6], sme_max=params[6])
 
 
 def detprob_logit(m, params):
@@ -150,7 +201,8 @@ def completeness_limit(
     return completeness_mask
 
 
-def clean_cat(catname, config=None, completeness_cat=None, completeness_threshold=0.05):
+def clean_cat(catname, config=None, completeness_cat=None, completeness_threshold=0.05,
+              real_mask=None):
     """Cleans a catalog by applying quality cuts on specific columns.
 
     Filters the input catalog based on the following criteria:
@@ -176,7 +228,14 @@ def clean_cat(catname, config=None, completeness_cat=None, completeness_threshol
     config : dict, optional
             Pipeline config. If it sets 'max_exposures_per_month', also
             requires 'ra0'/'dec0' and either 'exposures_file' or the
-            $DES_EXPOSURES env var (a pixmappy exposures table).
+            $DES_EXPOSURES env var (a pixmappy exposures table). If it sets
+            'max_isolated_fraction', drops exposures whose detections are
+            mostly isolated (see `isolated_exposure_mask`).
+    real_mask : numpy.ndarray of bool, optional
+            Which rows are real detections (False for injected fakes), so
+            the isolated-exposure rule is decided on the real detections
+            alone and the real and injection runs drop the same exposures.
+            Default: every row is real.
     Returns
     -------
     cleancat : same type as `catname`
@@ -193,8 +252,10 @@ def clean_cat(catname, config=None, completeness_cat=None, completeness_threshol
     try:
         # cleanmask &= np.abs(catname["SPREAD_MODEL"]) < 3 * catname["SPREADERR_MODEL"]
 
-        extval = wavg_extended_class_y6a2(
-            catname["SPREAD_MODEL"], catname["SPREADERR_MODEL"]
+        # Single-epoch refit of the DES classifier (the WAVG thresholds call
+        # most faint single-epoch stars class 2 from SPREADERR_MODEL alone).
+        extval = single_epoch_extended_class(
+            catname["SPREAD_MODEL"], catname["SPREADERR_MODEL"], catname["BAND"]
         )
         # ponytail: extval<=1 (high-confidence + likely star, -9 failures
         # still pass through same as before) instead of just !=3 -- crowded
@@ -239,6 +300,16 @@ def clean_cat(catname, config=None, completeness_cat=None, completeness_threshol
         except (KeyError, ValueError):
             print("No exclusion-region cleaning (missing BEST_RA/BEST_DEC)...")
 
+    # Before thinning, so the thinning picks among the good exposures.
+    max_iso = None if config is None else config.get("max_isolated_fraction")
+    if max_iso is not None and cleanmask.any():
+        try:
+            cleanmask &= isolated_exposure_mask(
+                catname, cleanmask, config["modest"]["linklength"], max_iso, real_mask
+            )
+        except (KeyError, ValueError):
+            print("No isolated-exposure cleaning (missing XI/ETA/EXPNUM)...")
+
     max_exp_per_month = None if config is None else config.get("max_exposures_per_month")
     if max_exp_per_month is not None:
         exposures_file = config.get("exposures_file") or os.environ["DES_EXPOSURES"]
@@ -260,6 +331,36 @@ def clean_cat(catname, config=None, completeness_cat=None, completeness_threshol
             )
 
     return cleanmask
+
+
+def isolated_exposure_mask(cat, use, linklength_arcsec, max_fraction, real_mask=None):
+    """Mask (one bool per row of cat) that is False for every detection of an
+    exposure whose detections are mostly isolated in this catalog.
+
+    A detection is isolated if no other used detection, from any exposure,
+    lies within linklength_arcsec (modest.linklength) -- exactly a singleton
+    of the modest friends-of-friends grouping. A good exposure has a few
+    percent isolated whatever the stellar density, because it sees the same
+    stars as the other exposures of the same sky; exposures catalogued with a
+    bad background are mostly spurious detections (seen: 51-90% isolated, vs
+    <~13% for good ones). Those can never form slow movers and flood the
+    fast-mover search, so they are dropped whole when the isolated fraction of
+    their used, real detections exceeds max_fraction.
+    """
+    ref = use if real_mask is None else use & real_mask
+    idx = np.flatnonzero(ref)
+    if len(idx) < 2:
+        return np.ones(len(cat), dtype=bool)
+    tree = arborist(cat["XI"][idx], cat["ETA"][idx])
+    dist, _ = tree.query(tree.data, k=2, workers=-1)
+    isolated = dist[:, 1] > linklength_arcsec / 3600.0
+    expnum, inv = np.unique(cat["EXPNUM"][idx], return_inverse=True)
+    frac = np.bincount(inv, weights=isolated) / np.bincount(inv)
+    bad = frac > max_fraction
+    print(f"Isolated-exposure cut (>{max_fraction:.0%} isolated): dropping {bad.sum()} of "
+          f"{len(expnum)} exposures, {np.bincount(inv)[bad].sum()} detections"
+          + (": " + ", ".join(f"{e} ({f:.0%})" for e, f in zip(expnum[bad], frac[bad])) if bad.any() else ""))
+    return ~np.isin(cat["EXPNUM"], expnum[bad])
 
 
 def thin_exposures_by_pointing(

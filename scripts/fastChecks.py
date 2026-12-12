@@ -4,7 +4,7 @@ Command-line wrapper to run the fast-checker against a catalog of detections.
 This script:
 - Loads a YAML config
 - Reads and cleans the detections catalog (FITS)
-- Reads a catalog of objects to check (FITS) with columns: xi, eta, ra, dec, pmra, pmdec, parallax (a *_movers extension)
+- Reads a catalog of objects to check (FITS) with columns: xi, eta, ra, dec, pmxi, pmeta, parallax (a *_movers extension)
 - Runs highpm.fast_checks.fast_checker
 - Writes results to FITS using highpm.fits_writer.output_fits
 
@@ -34,7 +34,7 @@ from highpm.fits_writer import output_fits
 from highpm.pm_setup import build_fitter, read_pm_cat, validate_config
 
 def _validate_fastcat_columns(arr: np.ndarray):
-    required = ["xi", "eta", "ra", "dec", "pmra", "pmdec", "parallax"]
+    required = ["xi", "eta", "ra", "dec", "pmxi", "pmeta", "parallax"]
     missing_cols = [c for c in required if c not in arr.dtype.names]
     if missing_cols:
         raise ValueError(
@@ -84,6 +84,7 @@ def run_fast_checks(
     if injection_file is not None:
         print(f"Loading injected fake stars from: {injection_file}")
         injected_stars = read_pm_cat(injection_file)
+        n_real = len(cat)
         cat = np.concatenate([cat, injected_stars])
         print(f"Catalog size after adding injections: {len(cat)}")
 
@@ -93,7 +94,8 @@ def run_fast_checks(
     # Same cleaning (and exposure thinning) as scripts/PM.py, so the search
     # runs over the detections PM actually used and cat_idx maps back to the
     # same rows of the input catalog.
-    cleanmask = clean_cat(cat, config)
+    real_mask = np.arange(len(cat)) < (n_real if injection_file is not None else len(cat))
+    cleanmask = clean_cat(cat, config, real_mask=real_mask)
     cat_idx = np.arange(len(cat))[cleanmask]
     raw_cat = cat  # uncleaned, for the stationary-counterpart guard
     cat = cat[cleanmask]

@@ -53,12 +53,14 @@ def run_pm(
     if injection_file is not None:
         print(f"Loading injected fake stars from: {injection_file}")
         injected_stars = read_pm_cat(injection_file)
+        n_real = len(cat)
         cat = np.concatenate([cat, injected_stars])
         print(f"Catalog size after adding injections: {len(cat)}")
 
     print(f"Detections loaded: {len(cat)}")
 
-    cleanmask = clean_cat(cat, config)
+    real_mask = np.arange(len(cat)) < (n_real if injection_file is not None else len(cat))
+    cleanmask = clean_cat(cat, config, real_mask=real_mask)
     cat_idx = np.arange(len(cat))[cleanmask]
     cat = cat[cleanmask]
     print(f"Detections after cleaning: {len(cat)}")
