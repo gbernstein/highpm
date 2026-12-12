@@ -13,7 +13,21 @@ except ImportError:
 print('Python version = ',sys.version)
 py_version = "%d.%d"%sys.version_info[0:2]  # we check things based on the major.minor version.
 
-dependencies = ['numpy', 'astropy', 'pixmappy']
+dependencies = [
+    'numpy',
+    'scipy',
+    'fitsio',
+    'h5py',  # pixmappy's HDF5 exposure table
+    'healpy',
+    'pyyaml',
+    'scikit-learn',  # DBSCAN
+    'tqdm',
+    'astropy',  # astropy.time only
+    'matplotlib',  # matplotlib.path in fake_detections
+    'requests',  # fake_star
+    'pixmappy',
+]
+extras = {'test': ['pytest']}
 
 with open('README.md') as file:
     long_description = file.read()
@@ -44,5 +58,6 @@ dist = setup(
         download_url="https://github.com/gbernstein/highpm/releases/tag/v%s.zip"%highpm_version,
         packages=['highpm'],
         install_requires=dependencies,
+        extras_require=extras,
     )
 

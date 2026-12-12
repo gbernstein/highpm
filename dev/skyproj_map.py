@@ -1,8 +1,8 @@
 """Sky map of a per-position quantity in the McBryde-Thomas projection and
 frame of Rubin RTN-011 Figure 7 (skyproj, lon_0=0, RA increasing left).
 
-Input is a table (anything astropy reads; whitespace .txt with a '#' header
-line works) with either --ra/--dec columns (binned into healpixels: counts,
+Input is a table (FITS, pixmappy-style HDF5, CSV, or whitespace .txt/.dat with a
+'#' column-name header line) with either --ra/--dec columns (binned into healpixels: counts,
 or the per-pixel mean of --value) or a --pixel column of healpix RING
 indices plus a --value column.
 """
@@ -10,9 +10,10 @@ indices plus a --value column.
 import argparse
 
 import matplotlib.pyplot as plt
+import fitsio
+import h5py
 import numpy as np
 import skyproj
-from astropy.table import Table
 
 EXTENT = (-180, 180, -75, 40)  # reproduces RTN-011 Fig. 7's frame
 
@@ -44,9 +45,15 @@ def plot_skymap(ra=None, dec=None, values=None, pixels=None, nside=32, label="",
 
 
 def _read_table(path):
-    if path.endswith((".txt", ".dat")):
-        return Table.read(path, format="ascii.commented_header")
-    return Table.read(path)
+    """Structured array from FITS, HDF5 (single dataset or '__astropy_table__'), CSV or '#'-header text."""
+    if path.endswith((".txt", ".dat", ".csv")):
+        delim = "," if path.endswith(".csv") else None
+        return np.genfromtxt(path, names=True, dtype=None, encoding=None, delimiter=delim, ndmin=1)
+    if path.endswith((".hdf5", ".h5")):
+        with h5py.File(path, "r") as f:
+            key = "__astropy_table__" if "__astropy_table__" in f else next(iter(f))
+            return f[key][:]
+    return fitsio.read(path, ext=1)
 
 
 if __name__ == "__main__":

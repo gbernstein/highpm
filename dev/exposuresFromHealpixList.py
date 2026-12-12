@@ -10,20 +10,7 @@ _REPO_ROOT = os.path.abspath(os.path.join(_SCRIPT_DIR, ".."))
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from highpm.detection_packaging import get_exposures_near_healpix
-
-
-def _radec_from_table(tab):
-    """(expnum, ra_deg, dec_deg) from an exposure table, same convention as scripts/detectionPacking.py."""
-    col = {c.lower(): c for c in tab.colnames}
-    expnum = np.array(tab[col["expnum"]], dtype="i8")
-    if "ra" in col and "dec" in col:
-        ra = np.array(tab[col["ra"]], dtype="f8")
-        dec = np.array(tab[col["dec"]], dtype="f8")
-    else:
-        pole = np.array(tab[col["pole"]], dtype="f8")  # (N, 2) = [ra, dec] deg
-        ra, dec = pole[:, 0], pole[:, 1]
-    return expnum, ra, dec
+from highpm.detection_packaging import exposure_radec, get_exposures_near_healpix, read_exposure_table
 
 
 def exposures_for_healpixels(healpixels, expnum, ra, dec, nside):
@@ -73,12 +60,10 @@ if __name__ == "__main__":
     if not args.exposures_file or not args.healpix_npy or not args.output_file:
         parser.error("--exposures-file, --healpix-npy, and --output-file are required")
 
-    from astropy.table import Table
-
     healpixels = np.load(args.healpix_npy, allow_pickle=True)
     print(f"{len(healpixels)} healpixels in {args.healpix_npy}")
 
-    expnum, ra, dec = _radec_from_table(Table.read(args.exposures_file))
+    expnum, ra, dec = exposure_radec(read_exposure_table(args.exposures_file))
     exposures = exposures_for_healpixels(healpixels, expnum, ra, dec, args.nside)
 
     np.save(args.output_file, exposures)

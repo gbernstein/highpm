@@ -26,8 +26,8 @@ import re
 import sys
 
 import healpy as hp
+import fitsio
 import numpy as np
-from astropy.table import Table
 from astropy.time import Time
 from matplotlib.path import Path
 from scipy.sparse import coo_matrix
@@ -36,7 +36,8 @@ from scipy.spatial import cKDTree
 
 DEV = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, DEV)
-from exposuresFromHealpixList import _radec_from_table  # noqa: E402
+sys.path.insert(0, os.path.join(DEV, ".."))
+from highpm.detection_packaging import exposure_radec, read_exposure_table  # noqa: E402
 from skyproj_map import plot_skymap  # noqa: E402
 
 EXPOSURES = "/home2/vwetzell/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5"
@@ -78,7 +79,7 @@ def thin(idx, expo, ra, dec):
 
 def focalplane_stamp(en, ra, dec):
     """Median (xi, eta) corners (deg) of each CCD, (61, 2, 4), and stamp sample points (rad), (P, 2)."""
-    cc = Table.read(CCDCORNERS)
+    cc = fitsio.read(CCDCORNERS)
     u, n61 = np.unique(cc["expnum"], return_counts=True)
     pick = np.random.default_rng(1).choice(np.intersect1d(u[n61 == 61], en), 200, replace=False)
     cc = cc[np.isin(cc["expnum"], pick)]
@@ -128,8 +129,8 @@ def main():
     args = parser.parse_args()
     tag = "_thinned" if args.thin else ""
 
-    expo = Table.read(EXPOSURES, path="__astropy_table__")
-    en, ra, dec = _radec_from_table(expo)
+    expo = read_exposure_table(EXPOSURES)
+    en, ra, dec = exposure_radec(expo)
     corners, pts = focalplane_stamp(en, ra, dec)
     np.save(os.path.join(DEV, "decam_focalplane_stamp.npy"), corners)
     print(len(pts), "stamp points")

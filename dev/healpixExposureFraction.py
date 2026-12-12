@@ -6,6 +6,12 @@ from glob import glob
 
 import numpy as np
 
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from highpm.detection_packaging import read_exposure_table  # noqa: E402
+
 DEFAULT_PATTERN = "gpr_*_*.fits"  # same convention as dev/exposuresToDo.py
 DEFAULT_REGEX = r"(\d{7})(?=_[griz]\.fits$)"  # 7-digit expnum before _<band>.fits, same as dev/exposuresToDo.py
 
@@ -61,7 +67,7 @@ if __name__ == "__main__":
             "(from the pointing table) are present in a directory of exposure files."
         )
     )
-    parser.add_argument("--pointing-file", help="Path to delveExposures.hdf5 (astropy Table).")
+    parser.add_argument("--pointing-file", help="Path to delveExposures.hdf5 (pixmappy exposure table).")
     parser.add_argument(
         "--healpix-npy",
         help="Optional .npy healpixel list (e.g. from dev/healpixExposuresAroundPoint.py); "
@@ -122,9 +128,8 @@ if __name__ == "__main__":
         parser.error("--ra and --dec must be given together")
 
     import healpy as hp
-    from astropy.table import Table
 
-    cat = Table.read(args.pointing_file, path="__astropy_table__")
+    cat = read_exposure_table(args.pointing_file)
     ra, dec = cat["pole"][:, 0], cat["pole"][:, 1]
     pixel_lists = exposure_pixels(ra, dec, args.nside, args.radius, hp)
     table_expnum = np.asarray(cat["expnum"])

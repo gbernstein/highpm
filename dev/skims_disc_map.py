@@ -12,11 +12,11 @@ import sys
 
 import healpy as hp
 import numpy as np
-from astropy.table import Table
 
 DEV = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, DEV)
-from exposuresFromHealpixList import _radec_from_table  # noqa: E402
+sys.path.insert(0, os.path.join(DEV, ".."))
+from highpm.detection_packaging import exposure_radec, read_exposure_table  # noqa: E402
 from skyproj_map import plot_skymap  # noqa: E402
 
 EXPOSURES = "/home2/vwetzell/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5"
@@ -27,7 +27,7 @@ NSIDE, RADIUS = 512, np.radians(1.0)
 def main():
     skims = {int(re.search(r"D(\d+)_", os.path.basename(f)).group(1))
              for b in "GRIZ" for f in glob.glob(f"{SKIMS}{b}/D*_{b.lower()}_cat.fits")}
-    en, ra, dec = _radec_from_table(Table.read(EXPOSURES, path="__astropy_table__"))
+    en, ra, dec = exposure_radec(read_exposure_table(EXPOSURES))
     k = np.isin(en, list(skims))
     counts = np.zeros(hp.nside2npix(NSIDE), dtype=np.int64)
     for v in hp.ang2vec(ra[k], dec[k], lonlat=True):

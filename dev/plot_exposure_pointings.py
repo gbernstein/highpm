@@ -1,11 +1,17 @@
 import argparse
 import os
 import re
+import sys
 from glob import glob
 
 import matplotlib.pyplot as plt
 import numpy as np
-from astropy.table import Table
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from highpm.detection_packaging import read_exposure_table  # noqa: E402
 
 DEFAULT_REGEX = r"(\d{7})"
 
@@ -20,7 +26,7 @@ def scan_expnums(directory, pattern, regex):
 
 
 def match_pointings(expnums, pointing_file):
-    cat = Table.read(pointing_file, path="__astropy_table__")
+    cat = read_exposure_table(pointing_file)
     mask = np.isin(np.asarray(cat["expnum"]), expnums)
     return cat["pole"][mask, 0], cat["pole"][mask, 1]
 
@@ -37,7 +43,7 @@ if __name__ == "__main__":
         help=f"Regex whose first group is the expnum (default: '{DEFAULT_REGEX}').",
     )
     parser.add_argument(
-        "--pointing-file", required=True, help="Path to delveExposures.hdf5 (astropy Table)."
+        "--pointing-file", required=True, help="Path to delveExposures.hdf5 (pixmappy exposure table)."
     )
     parser.add_argument("--output", default="exposure_pointings.png", help="Output image path.")
     args = parser.parse_args()

@@ -58,7 +58,6 @@ from glob import glob
 
 import fitsio
 import numpy as np
-from astropy.table import Table
 
 # Ensure project root is importable when running this script directly
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -74,6 +73,7 @@ from highpm.detection_packaging import (
     get_healpix_center,
     healpix_membership_mask,
     parallax_factors,
+    read_exposure_table,
     rotate_covariances_to_healpix_frame,
 )
 from highpm.gnomonic_converter import projectGnomonic
@@ -133,7 +133,7 @@ if __name__ == "__main__":
         healpix = args.healpix
 
     # Exposures pointed at this healpixel or a neighbour.
-    exposure_table = Table.read(args.exposures_file)
+    exposure_table = read_exposure_table(args.exposures_file)
     expnum, expra, expdec = exposure_radec(exposure_table)
     exposures = get_exposures_near_healpix(
         healpix, expra, expdec, expnum, nside=args.nside

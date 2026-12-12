@@ -28,10 +28,8 @@ COMPLETENESS_CAT_PATH = os.path.join(_REPO_ROOT, "data", "delve.exposures.comple
 EXPOSURES_PATH = os.path.expanduser("~/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5")
 
 
-from astropy.table import Table
-
 from highpm.gnomonic_converter import gnomonic_plate2sky, projectGnomonic
-from highpm.detection_packaging import get_healpix_center, parallax_factors
+from highpm.detection_packaging import get_healpix_center, parallax_factors, read_exposure_table
 from highpm.position_correction import TRAP_SHIFT_FLAG_MAS
 
 rng = np.random.default_rng(42)
@@ -253,7 +251,7 @@ def generate_fake_detections(
     # the real detections' PAR_XI/PAR_ETA so injected and real stars obey the
     # same parallax model.
     f_ra, f_dec = parallax_factors(
-        Table.read(exposures_file),
+        read_exposure_table(exposures_file),
         unique_observations["EXPNUM"],
         real_header["RA0"],
         real_header["DEC0"],

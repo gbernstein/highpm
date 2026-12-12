@@ -6,6 +6,12 @@ from glob import glob
 
 import numpy as np
 
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from highpm.detection_packaging import read_exposure_table  # noqa: E402
+
 
 def _disc_pixels(nside: int, ra: float, dec: float, radius_deg: float) -> np.ndarray:
     """Healpixels overlapping a disc of radius_deg centered on (ra, dec) [deg]."""
@@ -82,14 +88,12 @@ if __name__ == "__main__":
     if not args.exposure_table:
         raise SystemExit("No exposure table: pass --exposure-table or set $DES_EXPOSURES.")
 
-    from astropy.table import Table
-
     expnums = _expnums_in_dir(args.exposure_dir, args.pattern)
     if not expnums:
         raise SystemExit(f"No exposures matched '{args.pattern}' under {args.exposure_dir}.")
     print(f"{len(expnums)} exposures found in {args.exposure_dir}")
 
-    tab = Table.read(args.exposure_table)
+    tab = read_exposure_table(args.exposure_table)
     table_expnum = np.asarray(tab["expnum"])
     pole = np.asarray(tab["pole"])  # (N, 2) = [ra, dec] in degrees
 

@@ -4,13 +4,30 @@ one healpixel catalog in the healpixel's own gnomonic (xi, eta) frame."""
 import os
 
 import fitsio
+import h5py
 import healpy as hp
 import numpy as np
 import numpy.lib.recfunctions as rfn
 import yaml
-from astropy.table import Table
 
 from highpm.gnomonic_converter import gnomonicJacobian
+
+
+def read_exposure_table(path):
+    """pixmappy exposure table as a numpy structured array.
+
+    FITS (old y6a1) via fitsio; otherwise pixmappy v2 HDF5 (delveExposures.hdf5),
+    an astropy-written '__astropy_table__' dataset, via h5py.
+    """
+    if path.endswith((".fits", ".fits.gz", ".fit", ".fit.gz")):
+        return fitsio.read(path, ext=1)
+    with h5py.File(path, "r") as f:
+        return f["__astropy_table__"][:]
+
+
+def _columns(tab):
+    """Case-insensitive column lookup: lower-case name -> actual name."""
+    return {c.lower(): c for c in tab.dtype.names}
 
 
 def parallax_factors(tab, expnum, ra0, dec0, xi, eta):
@@ -21,8 +38,8 @@ def parallax_factors(tab, expnum, ra0, dec0, xi, eta):
 
     Parameters
     ----------
-    tab : astropy.table.Table
-        Exposure table with 'expnum' and 'obsicrs' (AU, 3-vector).
+    tab : np.ndarray
+        Exposure table (read_exposure_table) with 'expnum' and 'obsicrs' (AU, 3-vector).
     expnum : array of int
         Per-detection exposure number; every value must be in `tab`.
     ra0, dec0 : float
@@ -36,7 +53,7 @@ def parallax_factors(tab, expnum, ra0, dec0, xi, eta):
     par_xi, par_eta : np.ndarray
         Parallax factors, AU.
     """
-    col = {c.lower(): c for c in tab.colnames}
+    col = _columns(tab)
     tab_expnum = np.array(tab[col["expnum"]], dtype="i8")
     obs = np.array(tab[col["obsicrs"]], dtype="f8")  # (N, 3)
     order = np.argsort(tab_expnum)
@@ -344,9 +361,10 @@ def exposure_radec(tab):
 
     Parameters
     ----------
-    tab : astropy.table.Table
-        Needs 'expnum' and either 'ra'/'dec' (old y6a1 FITS) or
-        'pole' = [ra, dec] (pixmappy v2 HDF5). Case-insensitive.
+    tab : np.ndarray
+        Exposure table (read_exposure_table). Needs 'expnum' and either
+        'ra'/'dec' (old y6a1 FITS) or 'pole' = [ra, dec] (pixmappy v2 HDF5).
+        Case-insensitive.
 
     Returns
     -------
@@ -354,7 +372,7 @@ def exposure_radec(tab):
     ra, dec : np.ndarray of float64
         Deg.
     """
-    col = {c.lower(): c for c in tab.colnames}
+    col = _columns(tab)
     expnum = np.array(tab[col["expnum"]], dtype="i8")
     if "ra" in col and "dec" in col:
         ra = np.array(tab[col["ra"]], dtype="f8")
@@ -366,8 +384,8 @@ def exposure_radec(tab):
 
 
 def load_exposure_radec(path):
-    """exposure_radec on a table read from `path` (FITS or HDF5)."""
-    return exposure_radec(Table.read(path))
+    """exposure_radec on read_exposure_table(path)."""
+    return exposure_radec(read_exposure_table(path))
 
 
 def get_exposures_near_healpix(ipix, ra, dec, expnums, nside=32):

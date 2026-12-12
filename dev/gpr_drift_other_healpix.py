@@ -5,14 +5,12 @@ MJD and parallax factors come from delveExposures.hdf5 (same recipe as position_
 import argparse, os, sys
 import multiprocessing as mp
 import fitsio, h5py, numpy as np
-from astropy.table import Table
 from scipy.spatial import cKDTree
 
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from healpix_region_data import load_coadd
-from exposuresFromHealpixList import _radec_from_table
-from highpm.detection_packaging import get_exposures_near_healpix
+from highpm.detection_packaging import exposure_radec, get_exposures_near_healpix, read_exposure_table
 from highpm.position_correction import getGPRFile
 from plot_gpr_vs_gaia_per_exposure import fit_line, robust_std, GAIA_REF_MJD, YEAR, MAS
 
@@ -64,8 +62,8 @@ if __name__ == "__main__":
     ap.add_argument("healpix", type=int, nargs="+")
     ap.add_argument("--nproc", type=int, default=24)
     a = ap.parse_args()
-    t = Table.read("/home2/vwetzell/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5", path="__astropy_table__")
-    en, ra, dec = _radec_from_table(t)
+    t = read_exposure_table("/home2/vwetzell/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5")
+    en, ra, dec = exposure_radec(t)
     _G.update(en=np.asarray(t["expnum"]), mjd=np.asarray(t["mjdmid"]), obs=np.asarray(t["obsicrs"]))
     print(f"{'hp':>6} {'set':>4} {'comp':>4} {'n_exp':>5} {'slope mas/yr':>16} {'offset J2016':>14}")
     for h in a.healpix:

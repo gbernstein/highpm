@@ -1,15 +1,43 @@
 """Tests for highpm.detection_packaging."""
 
+import fitsio
+import h5py
 import numpy as np
-from astropy.table import Table
 
 from highpm.detection_packaging import (
     exclusion_region_mask,
     exposure_radec,
     parallax_factors,
+    read_exposure_table,
     rotate_covariances_to_healpix_frame,
 )
 from highpm.gnomonic_converter import gnomonicJacobian, gnomonic_plate2sky, projectGnomonic
+
+
+def _table(**cols):
+    """Structured array from column name -> values (multi-d values become sub-arrays)."""
+    cols = {k: np.asarray(v) for k, v in cols.items()}
+    n = len(next(iter(cols.values())))
+    tab = np.zeros(n, dtype=[(k, v.dtype, v.shape[1:]) for k, v in cols.items()])
+    for k, v in cols.items():
+        tab[k] = v
+    return tab
+
+
+def test_read_exposure_table(tmp_path):
+    """FITS via fitsio and pixmappy-style HDF5 via h5py give the same columns."""
+    tab = _table(expnum=[1, 2], pole=[[10.0, -30.0], [20.0, -40.0]],
+                 obsicrs=[[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
+    fits_path, h5_path = str(tmp_path / "exp.fits"), str(tmp_path / "exp.hdf5")
+    fitsio.write(fits_path, tab)
+    with h5py.File(h5_path, "w") as f:
+        f["__astropy_table__"] = tab
+    for path in (fits_path, h5_path):
+        got = read_exposure_table(path)
+        e, r, d = exposure_radec(got)
+        assert list(e) == [1, 2] and list(r) == [10.0, 20.0] and list(d) == [-30.0, -40.0]
+        cols = {c.lower(): c for c in got.dtype.names}
+        assert np.array_equal(got[cols["obsicrs"]], tab["obsicrs"])
 
 
 def test_rotate_covariances_to_healpix_frame():
@@ -100,14 +128,14 @@ def test_exclusion_region_mask():
 
 def test_exposure_radec_and_parallax_at_tangent_point():
     """Both exposure-table schemas; parallax factors at the tangent point."""
-    fits_like = Table({"expnum": [1, 2], "ra": [10.0, 20.0], "dec": [-30.0, -40.0]})
-    hdf5_like = Table({"expnum": [1, 2], "pole": [[10.0, -30.0], [20.0, -40.0]]})
+    fits_like = _table(EXPNUM=[1, 2], RA=[10.0, 20.0], DEC=[-30.0, -40.0])
+    hdf5_like = _table(expnum=[1, 2], pole=[[10.0, -30.0], [20.0, -40.0]])
     for t in (fits_like, hdf5_like):
         e, r, d = exposure_radec(t)
         assert list(e) == [1, 2] and list(r) == [10.0, 20.0] and list(d) == [-30.0, -40.0]
 
     # Observatory along +x: zero shift at (0, 0); +1 in xi at (90, 0).
-    par_tab = Table({"expnum": [7, 3], "obsicrs": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]})
+    par_tab = _table(expnum=[7, 3], obsicrs=[[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     px, pe = parallax_factors(par_tab, np.array([7, 7, 3]), 0.0, 0.0, 0.0, 0.0)
     assert np.allclose(px, [0.0, 0.0, 0.0]) and np.allclose(pe, [0.0, 0.0, -1.0])
     px, pe = parallax_factors(par_tab, np.array([7]), 90.0, 0.0, 0.0, 0.0)
@@ -125,7 +153,7 @@ def test_parallax_factors_off_center():
         xi, eta = rng.uniform(-1.1, 1.1, (2, n))
         obs = rng.normal(size=(n, 3))
         obs /= np.linalg.norm(obs, axis=1, keepdims=True)
-        tab = Table({"expnum": exps, "obsicrs": obs})
+        tab = _table(expnum=exps, obsicrs=obs)
         px, pe = parallax_factors(tab, exps, ra0, dec0, xi, eta)
 
         ra, dec = np.radians(gnomonic_plate2sky(xi, eta, ra0, dec0))

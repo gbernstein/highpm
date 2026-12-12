@@ -21,14 +21,19 @@ import os
 import sys
 import tempfile
 
+import h5py
 import numpy as np
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from healpixFromExposures import _disc_pixels  # noqa: E402
-from exposuresFromHealpixList import _radec_from_table, exposures_for_healpixels  # noqa: E402
+from exposuresFromHealpixList import exposures_for_healpixels  # noqa: E402
+from highpm.detection_packaging import exposure_radec, read_exposure_table  # noqa: E402
 from build_pmsculptor_exposures import _intersect_exposures, _skimmed_expnums  # noqa: E402
 
 # Center of the Sculptor dwarf spheroidal, matching dev/plot_sculptor_finished_healpix.py.
@@ -37,7 +42,6 @@ SCULPTOR_RA, SCULPTOR_DEC = 15.038750, -33.709000
 
 def _self_test() -> None:
     import healpy as hp
-    from astropy.table import Table
 
     with tempfile.TemporaryDirectory() as skims, tempfile.TemporaryDirectory() as gpr:
         nside = 32
@@ -45,10 +49,11 @@ def _self_test() -> None:
         ra_in, dec_in = hp.pix2ang(nside, int(pix[0]), lonlat=True)
 
         des_exposures = os.path.join(gpr, "exposures.hdf5")
-        Table({
-            "expnum": [111, 222, 333],
-            "pole": [[ra_in, dec_in], [200.0, 10.0], [ra_in, dec_in]],
-        }).write(des_exposures, path="__astropy_table__")
+        tab = np.zeros(3, dtype=[("expnum", "i8"), ("pole", "f8", (2,))])
+        tab["expnum"] = [111, 222, 333]
+        tab["pole"] = [[ra_in, dec_in], [200.0, 10.0], [ra_in, dec_in]]
+        with h5py.File(des_exposures, "w") as f:  # pixmappy layout
+            f["__astropy_table__"] = tab
 
         for f in ("DECam_00000111_r.fits", "DECam_00000333_r.fits"):
             open(os.path.join(skims, f), "w").close()
@@ -66,10 +71,7 @@ def _self_test() -> None:
 def _build(skims_path, gpr_path, des_exposures, ra, dec, radius_deg, nside, complete_only=False):
     healpixels = _disc_pixels(nside, ra, dec, radius_deg)
 
-    from astropy.table import Table
-
-    read_kwargs = {"path": "__astropy_table__"} if des_exposures.endswith((".hdf5", ".h5")) else {}
-    expnum, exp_ra, exp_dec = _radec_from_table(Table.read(des_exposures, **read_kwargs))
+    expnum, exp_ra, exp_dec = exposure_radec(read_exposure_table(des_exposures))
     available = _intersect_exposures(skims_path, gpr_path)
 
     if complete_only:

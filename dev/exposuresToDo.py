@@ -6,6 +6,12 @@ from glob import glob
 
 import numpy as np
 
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from highpm.detection_packaging import read_exposure_table  # noqa: E402
+
 if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(
@@ -52,7 +58,7 @@ if __name__ == "__main__":
         "--pointing-file",
         type=str,
         default=None,
-        help="(Optional) Path to delveExposures.hdf5 (astropy Table) with pointing info.",
+        help="(Optional) Path to delveExposures.hdf5 (pixmappy exposure table) with pointing info.",
     )
 
     parser.add_argument("--ra", type=float, default=None, help="Cone-search center RA (deg).")
@@ -90,9 +96,8 @@ if __name__ == "__main__":
 
     def _cone_search(pointing_file, ra0, dec0, radius_deg):
         import healpy as hp
-        from astropy.table import Table
 
-        cat = Table.read(pointing_file, path="__astropy_table__")
+        cat = read_exposure_table(pointing_file)
         center = hp.ang2vec(ra0, dec0, lonlat=True)
         vecs = hp.ang2vec(cat["pole"][:, 0], cat["pole"][:, 1], lonlat=True)
         sep = np.degrees(np.arccos(np.clip(vecs @ center, -1.0, 1.0)))
@@ -109,10 +114,9 @@ if __name__ == "__main__":
 
         if healpix is not None and pointing_file is not None:
             import healpy as hp
-            from astropy.table import Table
 
-            # delveExposures.hdf5: astropy Table; pointing center is the "pole" (ra, dec) column
-            exposure_cat = Table.read(pointing_file, path="__astropy_table__")
+            # delveExposures.hdf5: pointing center is the "pole" (ra, dec) column
+            exposure_cat = read_exposure_table(pointing_file)
             ra = exposure_cat["pole"][:, 0]
             dec = exposure_cat["pole"][:, 1]
 

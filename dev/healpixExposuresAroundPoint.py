@@ -7,9 +7,12 @@ import numpy as np
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
 
 from healpixFromExposures import _disc_pixels  # noqa: E402
-from exposuresFromHealpixList import _radec_from_table  # noqa: E402
+from highpm.detection_packaging import exposure_radec, read_exposure_table  # noqa: E402
 
 
 def exposures_near_pixel_centers(pix_ra, pix_dec, expnum, exp_ra, exp_dec, radius_deg):
@@ -69,15 +72,13 @@ if __name__ == "__main__":
         parser.error("--ra, --dec, --exposures-file, --healpix-output, and --exposures-output are required")
 
     import healpy as hp
-    from astropy.table import Table
 
     healpixels = _disc_pixels(args.nside, args.ra, args.dec, args.search_radius)
     np.save(args.healpix_output, healpixels)
     print(f"{len(healpixels)} healpixels (nside {args.nside}) saved to {args.healpix_output}")
 
     pix_ra, pix_dec = hp.pix2ang(args.nside, healpixels, lonlat=True)
-    read_kwargs = {"path": "__astropy_table__"} if args.exposures_file.endswith((".hdf5", ".h5")) else {}
-    expnum, exp_ra, exp_dec = _radec_from_table(Table.read(args.exposures_file, **read_kwargs))
+    expnum, exp_ra, exp_dec = exposure_radec(read_exposure_table(args.exposures_file))
     exposures = exposures_near_pixel_centers(pix_ra, pix_dec, expnum, exp_ra, exp_dec, args.exposure_radius)
 
     np.save(args.exposures_output, exposures)

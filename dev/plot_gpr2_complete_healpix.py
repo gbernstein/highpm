@@ -7,13 +7,11 @@ import sys
 import healpy as hp
 import matplotlib.pyplot as plt
 import numpy as np
-from astropy.table import Table
 from matplotlib.patches import Polygon
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
-from exposuresFromHealpixList import _radec_from_table  # noqa: E402
-from highpm.detection_packaging import get_exposures_near_healpix  # noqa: E402
+from highpm.detection_packaging import exposure_radec, get_exposures_near_healpix, read_exposure_table  # noqa: E402
 
 B = "/data8/shared/decampm/PMSculptor_8deg/"
 NSIDE = 32
@@ -21,8 +19,8 @@ SCULPTOR_RA, SCULPTOR_DEC = 15.038750, -33.709000
 
 hpx = np.load(B + "pmsculptor8deg_healpix.npy")
 run = {int(x) for x in np.load(B + "pmsculptor8deg_exposures.npy")}
-en, ra, dec = _radec_from_table(Table.read(
-    "/home2/vwetzell/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5", path="__astropy_table__"))
+en, ra, dec = exposure_radec(read_exposure_table(
+    "/home2/vwetzell/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5"))
 new = set()
 for b in "griz":
     for f in glob.glob(f"/data8/shared/decampm/GPR2/CAT/{b}/gprx_*_{b}.fits"):
