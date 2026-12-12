@@ -19,13 +19,15 @@ tail of the KERNEL_TAGS (a random draw rarely reaches them, and they fix the ker
 
 Reference: isolated Y6 Gold point sources (EXT_MASH 0-1, FLAGS_GOLD == 0, no other
 gold object within ISOLATION_ARCSEC; EXT_MASH == 0 alone runs out below i ~ 23.5, short
-of deep exposures' m50) inside the exposure's CCDs, away from edges.
+of deep exposures' m50) anywhere on the exposure's CCDs: the full CCD polygons, the same
+ones fake_detections.py places fakes on, so detection losses near CCD edges are in c.
 The fakes pipeline removes FOV, charge-trap and blended fakes itself, so those losses
-are kept out of c. Detected: matched within 1" to a skim detection passing clean_cat's
-flag cuts (FLAGS < 4, IMAFLAGS_ISO == 0). clean_cat's single-epoch star/galaxy cut is
-deliberately left out: it rejects a large, S/N-dependent fraction of faint true stars
-that isn't a detection threshold and doesn't follow this logistic (see
-dev/check_star_class_loss.py).
+are kept out of c. Detected: matched within 1" to a skim detection that would reach
+PM.py's first modest-mover round, i.e. passing detectionPacking.py's PSF S/N cut
+(FLUX_PSF / FLUXERR_PSF >= MIN_SNR) and clean_cat's flag (FLAGS < 4, IMAFLAGS_ISO == 0)
+and single-epoch star/galaxy (single_epoch_extended_class <= 1, the same function) cuts.
+Fakes always pass the latter two, so their losses must be in the curve: at g ~ 24 the
+S/N cut alone drops ~40% of real point-source detections.
 
 Gold magnitude errors and k are combined in quadrature (logistic sigma = 1.814/k), so
 the fitted k is that of exact magnitudes, as the fakes have. Each exposure carries equal
@@ -50,6 +52,8 @@ from scipy.optimize import minimize
 from scipy.spatial import cKDTree
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+from highpm.cat_reader import single_epoch_extended_class  # noqa: E402
 from build_completeness_table import FWHM_DEFAULT, seeing_loss  # noqa: E402
 from measure_exposure_depth import NSIDE, SKIM, match  # noqa: E402
 
@@ -60,8 +64,8 @@ CORNERS = os.path.join(REPO, "data", "delve.ccdcorners.fits")
 OUT = os.path.join(REPO, "data", "snr_threshold.fits")
 DIAG = os.path.join(REPO, "dev", "snr_threshold_calibration.npz")
 
-SHRINK = 0.97  # pull CCD polygons toward their centers to stay off the edges
 ISOLATION_ARCSEC = 2.0
+MIN_SNR = 5.0  # detectionPacking.py --snr-threshold default
 FIT_MAG = (18.0, 26.0)  # bright limit keeps saturation out of c
 EXPTIME_BINS = [0, 45, 75, 105, 160, 250, 1000]
 KERNEL_TAGS = ("DES", "DELVE")
@@ -86,7 +90,6 @@ def reference_stars(expnum, band, cc, mash_max=1):
     ccd = np.zeros(len(g), "i2")
     for row in cc:
         v = np.c_[row["ra"][:4], row["dec"][:4]]
-        v = v.mean(0) + SHRINK * (v - v.mean(0))
         ccd[Path(v).contains_points(np.c_[ra, dec]) & (ccd == 0)] = row["ccdnum"]
     on = ccd > 0
 
@@ -104,11 +107,15 @@ def reference_stars(expnum, band, cc, mash_max=1):
     return mag[keep], g[f"PSF_MAG_ERR_APER_8_{B}"][keep], ccd[keep], ra[keep], dec[keep]
 
 
-def detected(expnum, band, ra, dec):
+def detected(expnum, band, ra, dec, min_snr=MIN_SNR):
     s = fitsio.read(SKIM.format(B=band.upper(), e=expnum, b=band),
-                    columns=["RA", "DEC", "FLAGS", "IMAFLAGS_ISO"])
+                    columns=["RA", "DEC", "FLAGS", "IMAFLAGS_ISO", "FLUX_PSF", "FLUXERR_PSF",
+                             "SPREAD_MODEL", "SPREADERR_MODEL"])
     idx = match(ra, dec, s["RA"], s["DEC"])
-    passes = (s["FLAGS"] < 4) & (s["IMAFLAGS_ISO"] == 0)
+    snr = s["FLUX_PSF"] / np.where(s["FLUXERR_PSF"] > 0, s["FLUXERR_PSF"], np.inf)
+    passes = ((s["FLAGS"] < 4) & (s["IMAFLAGS_ISO"] == 0) & (snr >= min_snr)
+              & (single_epoch_extended_class(s["SPREAD_MODEL"], s["SPREADERR_MODEL"],
+                                             np.full(len(s), band)) <= 1))
     return (idx >= 0) & passes[np.maximum(idx, 0)]
 
 
@@ -122,12 +129,12 @@ def fit_free(mag, det):
 
 
 def stars_for(args):
-    row, cc = args
+    row, cc, min_snr = args
     e, b = int(row["expnum"]), str(row["band"])
     mag, err, ccd, ra, dec = reference_stars(e, b, cc)
     m1 = row["m1_ccd"][ccd]
     ok = np.isfinite(m1) & np.isfinite(err)
-    det = detected(e, b, ra[ok], dec[ok])
+    det = detected(e, b, ra[ok], dec[ok], min_snr)
     fwhm = np.full(ok.sum(), np.nan_to_num(row["fwhm"], nan=FWHM_DEFAULT))
     return e, mag[ok], err[ok], m1[ok], det, fwhm
 
@@ -155,7 +162,12 @@ def main():
     ap.add_argument("--per-bin", type=int, default=10, help="exposures per band/tag/exptime bin")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("-j", "--jobs", type=int, default=32)
+    ap.add_argument("--min-snr", type=float, default=MIN_SNR,
+                    help="PSF S/N cut; must match detectionPacking.py --snr-threshold")
+    ap.add_argument("--out", default=OUT, help="threshold table; diagnostics go to DIAG with the same suffix")
     args = ap.parse_args()
+    suffix = os.path.basename(args.out)[len("snr_threshold"):-len(".fits")]
+    diag_path = DIAG.replace(".npz", f"{suffix}.npz")
     rng = np.random.default_rng(args.seed)
 
     depth = fitsio.read(DEPTH)
@@ -180,7 +192,7 @@ def main():
 
     corners = fitsio.read(CORNERS, ext=1, columns=["expnum", "ccdnum", "ra", "dec"])
     corners = corners[np.isin(corners["expnum"], sample["expnum"])]
-    jobs = [(r, corners[corners["expnum"] == r["expnum"]]) for r in sample]
+    jobs = [(r, corners[corners["expnum"] == r["expnum"]], args.min_snr) for r in sample]
     with Pool(args.jobs) as pool:
         stars = {e: rest for e, *rest in pool.imap_unordered(stars_for, jobs)}
 
@@ -208,12 +220,12 @@ def main():
     out = np.array(fits, dtype=[("band", "U1"), ("tag", "U8"), ("nu", "f8"), ("k", "f8"),
                                 ("c", "f8"), ("kernel", "f8"), ("n_exp", "i4"),
                                 ("n_star", "i8")])
-    fitsio.write(OUT, out, clobber=True)
+    fitsio.write(args.out, out, clobber=True)
     d = np.array(diag, dtype=[("expnum", "i4"), ("band", "U1"), ("tag", "U8"), ("exptime", "f4"),
                               ("m1", "f8"), ("m1_ccd_std", "f4"), ("fwhm", "f4"), ("pred_m50", "f8"),
                               ("emp_m50", "f8"), ("emp_k", "f8"), ("emp_c", "f8"), ("nref", "i8")])
-    np.savez(DIAG, rows=d)
-    print(f"wrote {OUT} and {DIAG}")
+    np.savez(diag_path, rows=d)
+    print(f"wrote {args.out} and {diag_path} (S/N >= {args.min_snr:g})")
 
     print("\nper-exposure free-fit m50 minus calibrated prediction, median [robust std]:")
     for b in "griz":

@@ -23,6 +23,7 @@ plane) or an uncalibrated tag/band (e.g. DECADE_F z) are left out; fake_detectio
 gives them zero detection probability, with a warning.
 """
 
+import argparse
 import os
 
 import fitsio
@@ -47,9 +48,9 @@ def seeing_loss(fwhm, kernel):
     return 2.5 * np.log10((K ** 2 + fwhm ** 2) / (2 * K * fwhm))
 
 
-def build():
+def build(threshold=THRESHOLD):
     depth = fitsio.read(DEPTH)
-    thr = fitsio.read(THRESHOLD)
+    thr = fitsio.read(threshold)
     cal = {(r["band"], r["tag"]): r for r in thr}
 
     has_depth = np.isfinite(depth["m1"])
@@ -89,9 +90,13 @@ def injection_check(out):
 
 
 def main():
-    out, thr, skipped = build()
-    fitsio.write(OUT, out, clobber=True)
-    print(f"wrote {OUT}: {len(out)} exposures "
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--threshold", default=THRESHOLD, help="calibrate_snr_threshold.py output")
+    ap.add_argument("--out", default=OUT)
+    args = ap.parse_args()
+    out, thr, skipped = build(args.threshold)
+    fitsio.write(args.out, out, clobber=True)
+    print(f"wrote {args.out} from {args.threshold}: {len(out)} exposures "
           f"(skipped {skipped['no_depth']} without a depth, {skipped['uncalibrated']} with an uncalibrated tag)")
     for r in thr:
         print(f"  {r['band']} {r['tag']:6s} nu={r['nu']:.2f} k0={r['k']:.2f} c={r['c']:.3f} "
