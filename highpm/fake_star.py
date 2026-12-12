@@ -49,7 +49,7 @@ def generate_fake_mags(g_mag: np.ndarray, gi_color: np.ndarray):
 
 
 def generate_fake_star_catalog(
-    density: float, healpix: int, nside: int, output_file: str
+    density: float, healpix: int, nside: int, output_file: str, plx_max=None
 ):
     """
     Generate a fake star catalog for a given healpixel.
@@ -63,6 +63,10 @@ def generate_fake_star_catalog(
         Healpix nside parameter.
     output_file : str
         Path to the output FITS file where the catalog will be saved.
+    plx_max : float or None
+        If set, parallaxes are capped at this value (arcsec), the fast-mover
+        search's parallax bound (config fast.plx_max), so injected stars stay
+        inside the stated selection. Capped stars imply a v_t above the drawn one.
 
     """
 
@@ -96,9 +100,14 @@ def generate_fake_star_catalog(
     pm_xi = pm * np.cos(pm_angle)
     pm_eta = pm * np.sin(pm_angle)
 
-    # Generate paralaxes
-
-    parallax = rng.exponential(1.0 / 10.0, n_stars)
+    # Parallax from the PM and a tangential velocity, plx["] = 4.74 * mu["/yr] / v_t[km/s],
+    # with v_t log-uniform over disk-to-halo speeds. An independent exponential
+    # (mean 100 mas) put most fakes within ~10 pc, so the parallax prior in the
+    # PM fit rejected them and capped injection completeness well below the coadd's.
+    v_t = 10 ** rng.uniform(np.log10(20.0), np.log10(400.0), n_stars)
+    parallax = 4.74047 * pm / v_t
+    if plx_max:
+        parallax = np.minimum(parallax, plx_max)
 
     # Generate magnitudes and colors
     g_mag = rng.uniform(17, 30, n_stars)

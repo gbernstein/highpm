@@ -142,6 +142,7 @@ def multi_fit5d(fitter, detections_groups, cat, config):
     config_reqs = [
         "cores",
         "chunksize",
+        "mjd_ref",
         "time_sep",
         "chisqClip",
         "reducedChisqMax",
@@ -164,6 +165,10 @@ def multi_fit5d(fitter, detections_groups, cat, config):
         color_prior=config["fitting"]["color_prior"],
         colorFrac=config["fitting"]["colorFrac"],
         pm_prior=config["fitting"]["pm_prior"],
+        parallax_bounds=config["fitting"].get("parallax_bounds"),
+        # Reference epoch of the fitted positions. Without it fit5d silently
+        # falls back to its own default, whatever the config says.
+        mjd_ref=config["mjd_ref"],
     )
 
     # Multithreaded application of a 5D fitter to groups of detections

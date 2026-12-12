@@ -1,15 +1,22 @@
 import ctypes
+import warnings
 from functools import partial
 
 import numpy as np
-import scipy.spatial as spspace
 from scipy.sparse import coo_matrix, csr_matrix
 from sklearn.cluster import DBSCAN
+from sklearn.exceptions import EfficiencyWarning
 
 from .friends_of_friends import query_pairs_groups
 from .multithreader import multi_fit5d, multithreader
 from .pmfit import err2cov
-from .utils import arborist, chunked_pairs, filter_list, new_posvel
+from .utils import (
+    arborist,
+    filter_list,
+    link_pairs,
+    new_posvel,
+    pair_parallax_shift,
+)
 
 
 def _malloc_trim():
@@ -57,7 +64,7 @@ def new_modest_mover(sample, cat, config, mode="modest"):
              The minimum number of detections required to form a valid cluster.
          - 'mjd_ref': float, optional
              Reference Modified Julian Date for time normalization (default is
-             57388.0).
+             MJD_REF_DEFAULT, the Gaia DR4 epoch J2017.5).
          - 'min_dt': float, optional
              Minimum time difference (in years) required between detection pairs
              to be considered for clustering (default is 0.8).
@@ -123,88 +130,49 @@ def new_modest_mover(sample, cat, config, mode="modest"):
 
     indices = np.column_stack((sample[pairs[:, 0]], sample[pairs[:, 1]]))
 
+    # Bounded parallax (config[mode]["plx_max"], arcsec), as in the fast-mover
+    # linking: two pairs link if some parallax in [0, plx_max] brings them
+    # within eps. Uses fast.py's grouped search + exact test (utils.link_pairs).
+    plx_max = float(config[mode].get("plx_max", 0.0) or 0.0)
     large_threshold = config[mode].get("large_group_size", 100)
     is_large = len(sample) >= large_threshold
-    if not is_large:
-        X = posvel
-        Sigma = np.sqrt(cov)
-
-        D = np.zeros((len(dt), len(dt)))
-        for k in range(len(dt)):
-            xk = X[k]
-            sk2 = Sigma[k] ** 2
-            dk = X - xk
-            # ponytail: floor guards the true 0/0 case (dk==0 and var_sum==0,
-            # i.e. k compared with itself and both have exactly zero reported
-            # error).
-            var_sum = np.maximum(Sigma**2 + sk2, 1e-12)
-            D[k] = np.sum(dk**2 / var_sum, axis=1)
-
-        D = np.sqrt(D)
-    else:
-        # ponytail: dense D above is O(n_pairs^2) = O(len(sample)^4) -- for
-        # ~240-detection groups (Sculptor-core healpixels) that's a
-        # multi-GB-per-group matrix, and with several groups in flight across
-        # worker processes it OOMs the cluster. Mirror fast.py's
-        # whitened-KDTree + chunked-candidate-search + exact-recompute +
-        # sparse-matrix pattern instead: DBSCAN with a sparse precomputed
-        # matrix treats any pair absent from it as farther than eps, which is
-        # exactly what the exact-recompute-then-eps-cut below guarantees.
-        X = posvel
-        sigma0 = np.sqrt(np.maximum(np.median(cov, axis=0), 1e-12))
-        tree = spspace.KDTree(X / sigma0)
-        eps_pad = config[mode].get("eps_pad", 3.0)
-        whitened_radius = config[mode]["eps"] * eps_pad
-        # ponytail: a large group's whole pair-point set (~16k-29k) is smaller
-        # than fast.py's pair_batch_size default (20_000, sized for a
-        # multi-million-point global field) -- so chunked_pairs never actually
-        # split a dense group into multiple batches, and each of lines
-        # 145/148/149 below allocated one candidate-sized temp array per
-        # group (measured: single dense groups spiking several GB). A batch
-        # size scaled to this group's own density, not the global field's,
-        # keeps each batch's temp arrays bounded regardless of group density.
-        batch_size = config[mode].get("large_group_batch_size", 2_000)
-        # ponytail: this already runs inside one of large_group_cores_divisor's
-        # process-level Pool workers -- threading each small per-group batch
-        # search on top of that is nested oversubscription (N processes x 32
-        # threads each), not real parallelism, and was the likely source of
-        # the concurrent-run OOM that a single-process sequential replay of
-        # the same groups didn't reproduce.
-        workers = 1
-
-        i_kept, j_kept, d_kept = [], [], []
-        for i_batch, j_batch in chunked_pairs(tree, whitened_radius, batch_size, workers=workers):
-            diff = X[j_batch] - X[i_batch]
-            # ponytail: floor guards 0*inf=nan when two pairs share identical
-            # posvel and both report exactly zero variance.
-            invvar = 1.0 / np.maximum(cov[i_batch] + cov[j_batch], 1e-12)
-            d = np.sqrt(np.sum(diff * invvar * diff, axis=1))
-            mask = d < config[mode]["eps"]
-            if np.any(mask):
-                i_kept.append(i_batch[mask])
-                j_kept.append(j_batch[mask])
-                d_kept.append(d[mask])
-
-        if not i_kept:
+    g = None
+    if plx_max > 0:
+        par_x = np.array(cat["PAR_XI"][sample], dtype=np.float64)
+        par_y = np.array(cat["PAR_ETA"][sample], dtype=np.float64)
+        g = pair_parallax_shift(pairs, t, par_x, par_y, config)
+    # A DBSCAN with a sparse precomputed matrix treats any pair absent from it
+    # as farther than eps, which is exactly what link_pairs' exact test
+    # guarantees -- for small and large groups alike (the old dense
+    # O(n_pairs^2) matrix OOMed on ~240-detection groups). The batch size is
+    # scaled to one group, not the global field.
+    # ponytail: this already runs inside a process-level Pool worker, so the
+    # tree search stays single-threaded (workers=1) to avoid oversubscription.
+    links = link_pairs(
+        posvel, cov, config[mode]["eps"], config[mode].get("eps_pad", 3.0),
+        config[mode].get("large_group_batch_size", 2_000), 1, g=g, plx_max=plx_max,
+    )
+    if links is None:
+        if is_large:
             _malloc_trim()
-            return None
+        return None
+    i_idx, j_idx, d_all = links
+    D = csr_matrix(coo_matrix(
+        (np.concatenate([d_all, d_all]),
+         (np.concatenate([i_idx, j_idx]), np.concatenate([j_idx, i_idx]))),
+        shape=(len(dt), len(dt)),
+    ))
 
-        i_idx = np.concatenate(i_kept)
-        j_idx = np.concatenate(j_kept)
-        d_all = np.concatenate(d_kept)
-
-        rows = np.concatenate([i_idx, j_idx])
-        cols = np.concatenate([j_idx, i_idx])
-        data = np.concatenate([d_all, d_all])
-
-        D = csr_matrix(coo_matrix((data, (rows, cols)), shape=(len(dt), len(dt))))
-
-    clustering = DBSCAN(
-        eps=config[mode]["eps"],
-        min_samples=config[mode]["min_pairs"],
-        n_jobs=1,
-        metric="precomputed",
-    ).fit(D)
+    # DBSCAN re-adds the diagonal to the sparse graph, which unsorts it and
+    # makes sklearn warn once per group (it sorts internally); silence that.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", EfficiencyWarning)
+        clustering = DBSCAN(
+            eps=config[mode]["eps"],
+            min_samples=config[mode]["min_pairs"],
+            n_jobs=1,
+            metric="precomputed",
+        ).fit(D)
 
     obj_list = []
 
@@ -255,7 +223,7 @@ def new_modest_fitter(cat, fitter, config):
              Number of CPU cores to use for parallel processing. Default is 1.
          - 'mjd_ref': float, optional
              Reference Modified Julian Date for time normalization (default is
-             57388.0).
+             MJD_REF_DEFAULT, the Gaia DR4 epoch J2017.5).
          - 'min_dt': float, optional
              Minimum time difference (in years) required between detection pairs
              to be considered for clustering (default is 0.8).

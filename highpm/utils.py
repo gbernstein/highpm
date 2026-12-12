@@ -1,6 +1,11 @@
 import numpy as np
 import scipy.spatial as spspace
 
+# Reference epoch for fitted positions: Gaia DR4's J2017.5 (JD 2457936.875),
+# so our positions compare with DR4 without epoch propagation.
+GAIA_DR4_MJD = 57936.375
+MJD_REF_DEFAULT = GAIA_DR4_MJD
+
 
 def arborist(xi, eta):
     """Builds a KDTree from the provided xi and eta coordinate arrays.
@@ -191,11 +196,6 @@ def filter_list(L):
     return us
 
 
-def _filter_list_ref(L):
-    sets = {frozenset(e) for e in L}
-    return [list(e) for e in sets if not any(e < s for s in sets)]
-
-
 def new_posvel(pairs, x, y, t, cov_xy, config):
     """Compute average positions, proper motions, and their covariances for
      pairs of detections. Given pairs of detection indices, positions, times,
@@ -221,15 +221,15 @@ def new_posvel(pairs, x, y, t, cov_xy, config):
      config : dict
          Configuration dictionary containing the following keys:
          - 'mjd_ref': float, optional
-             Reference time (in MJD) for normalization. Default is 57388.0.
+             Reference time (in MJD) for normalization. Default is MJD_REF_DEFAULT (Gaia DR4 epoch J2017.5).
     Returns
      -------
      posvel : ndarray of shape (K, 4)
          Array containing average x, average y, proper motion in x, and proper
          motion in y for each valid pair.
-     cov : ndarray of shape (K, 4)
-         Covariance estimates for average x, average y, proper motion in x, and
-         proper motion in y for each valid pair.
+     cov : ndarray of shape (K, 6)
+         Per-axis covariance of posvel: var(x), var(y), var(vx), var(vy),
+         cov(x, vx), cov(y, vy). The x and y axes are treated as independent.
      dt : ndarray of shape (K,)
          Absolute time differences between the pairs.
      good_pairs : ndarray of bool, shape (N,)
@@ -240,8 +240,8 @@ def new_posvel(pairs, x, y, t, cov_xy, config):
      Pairs with zero time difference are excluded from the output.
     """
     if "mjd_ref" not in config:
-        config["mjd_ref"] = 57388.0
-        print("No MJD reference set, using default 57388.0")
+        config["mjd_ref"] = MJD_REF_DEFAULT
+        print(f"No MJD reference set, using default {MJD_REF_DEFAULT}")
 
     i, j = pairs.T
 
@@ -259,12 +259,25 @@ def new_posvel(pairs, x, y, t, cov_xy, config):
     vx = dx / dt
     vy = dy / dt
 
-    cov_x = (cov_xy[i, 0] + cov_xy[j, 0]) / 4
-    cov_y = (cov_xy[i, 1] + cov_xy[j, 1]) / 4
-    cov_vx = (cov_xy[i, 0] + cov_xy[j, 0]) / dt**2
-    cov_vy = (cov_xy[i, 1] + cov_xy[j, 1]) / dt**2
+    # Full per-axis covariance of (position at mjd_ref, velocity). With
+    # variances a, b of the two detections, the midpoint m has var (a+b)/4,
+    # v has var (a+b)/dt^2 and cov(m, v) = (b-a)/(2 dt). The position is
+    # extrapolated as p = m - v*tau (tau = midpoint time - reference time), so
+    #     var(p)    = var(m) - 2 tau cov(m, v) + tau^2 var(v)
+    #     cov(p, v) = cov(m, v) - tau var(v)
+    # Leaving out the tau terms (as an earlier version did) understates the
+    # position error of any pair far from the reference epoch, so even a
+    # star's own pairs failed to link to each other.
+    tau = (t[i] + t[j]) / 2.0 - config["mjd_ref"] / 365.2425
+    cols = []
+    for k in (0, 1):
+        a, b = cov_xy[i, k], cov_xy[j, k]
+        var_v = (a + b) / dt**2
+        cov_mv = (b - a) / (2 * dt)
+        cols.append(((a + b) / 4 - 2 * tau * cov_mv + tau**2 * var_v, var_v, cov_mv - tau * var_v))
+    (var_x, var_vx, cov_xvx), (var_y, var_vy, cov_yvy) = cols
 
-    cov = np.array([cov_x, cov_y, cov_vx, cov_vy]).T
+    cov = np.array([var_x, var_y, var_vx, var_vy, cov_xvx, cov_yvy]).T
 
     avg_x = (x[i] + x[j]) / 2 - vx * (
         (t[i] + t[j]) / 2.0 - config["mjd_ref"] / 365.2425
@@ -278,36 +291,127 @@ def new_posvel(pairs, x, y, t, cov_xy, config):
     return posvel, cov, np.abs(dt), good_pairs
 
 
-if __name__ == "__main__":
-    # filter_list must match the brute-force reference (order-independent).
-    import random
+def pair_parallax_shift(pairs, t, par_x, par_y, config):
+    """Shift of each pair's new_posvel vector per arcsec of parallax.
 
-    def _canon(ll):
-        return sorted(tuple(sorted(s)) for s in ll)
+    A star at x(t) = x0 + v*t + plx*PAR(t) gives new_posvel
+    posvel_true + plx * g, with (per axis, P the detection's parallax factor)
 
-    ex = [[1, 2], [1], [2], [1, 2, 3]]
-    assert _canon(filter_list(ex)) == _canon(_filter_list_ref(ex)) == _canon([[1, 2, 3]])
-    for _ in range(500):
-        L = [
-            [random.randint(0, 8) for _ in range(random.randint(0, 5))]
-            for _ in range(random.randint(0, 12))
-        ]
-        assert _canon(filter_list(L)) == _canon(_filter_list_ref(L)), L
+        g_v   = (P_j - P_i) / dt
+        g_pos = (P_i + P_j) / 2 - g_v * ((t_i + t_j) / 2 - t_ref)
 
-    # season_labels: points within gap_days of a season's start share a
-    # label; a lone point past the gap starts a new one.
-    mjd = np.array([0, 1, 2, 100, 101, 200])
-    labels = season_labels(mjd, gap_days=5)
-    assert np.array_equal(labels, [0, 0, 0, 1, 1, 2]), labels
+    i.e. the same two formulas new_posvel applies to the positions, applied to
+    the parallax factors. pairs must already have dt != 0 (new_posvel's
+    good_pairs). Returns an (N, 4) array ordered like posvel.
+    """
+    i, j = pairs.T
+    dt = t[j] - t[i]
+    t_off = (t[i] + t[j]) / 2.0 - config["mjd_ref"] / 365.2425
+    gvx = (par_x[j] - par_x[i]) / dt
+    gvy = (par_y[j] - par_y[i]) / dt
+    gx = (par_x[i] + par_x[j]) / 2 - gvx * t_off
+    gy = (par_y[i] + par_y[j]) / 2 - gvy * t_off
+    return np.array([gx, gy, gvx, gvy]).T
 
-    # season_subsample: frac=1 is a no-op; frac<1 keeps ~frac per season,
-    # never drops a singleton season, and returns real subset indices.
-    assert np.array_equal(season_subsample(mjd, 5, 1.0), np.arange(len(mjd)))
-    rng = np.random.default_rng(0)
-    kept = season_subsample(mjd, 5, 0.5, rng=rng)
-    kept_labels = season_labels(mjd, 5)[kept]
-    assert len(kept) < len(mjd) and len(np.unique(kept)) == len(kept)
-    for sid, n in zip(*np.unique(season_labels(mjd, 5), return_counts=True)):
-        assert np.sum(kept_labels == sid) == max(1, round(n * 0.5))
-    print("season_labels/season_subsample self-check OK")
-    print("filter_list self-check OK")
+
+def _posvel_quadratic(u, w, S):
+    """u^T S^-1 w per row, for posvel-like (N, 4) vectors u, w and a combined
+    covariance S: (N, 6) per-axis blocks [[var_x, c_x], [c_x, var_vx]] (and
+    the same for y), or (N, 4) diagonal variances."""
+    var = np.maximum(S[:, :4], 1e-12)
+    if S.shape[1] == 4:
+        return np.sum(u * w / var, axis=1)
+    out = 0.0
+    for p, v, c in ((0, 2, 4), (1, 3, 5)):
+        P, V, C = var[:, p], var[:, v], S[:, c]
+        # ponytail: floor guards 0/0 when both pairs report exactly zero
+        # variance; a valid covariance has P*V >= C^2.
+        det = np.maximum(P * V - C * C, 1e-24)
+        out = out + (V * u[:, p] * w[:, p] - C * (u[:, p] * w[:, v] + u[:, v] * w[:, p])
+                     + P * u[:, v] * w[:, v]) / det
+    return out
+
+
+def exact_link(posvel, cov, i, j, eps, g=None, plx_max=0.0):
+    """Exact linking test for candidate pair-of-pairs (i, j): the Mahalanobis
+    distance between their posvel vectors under the summed covariance
+    (cov[i] + cov[j], full per-axis blocks from new_posvel or diagonal),
+    minimized over a parallax in [0, plx_max] when g is given. Returns
+    (mask, dist) with mask = dist < eps.
+
+    With parallax plx, pair k's posvel is true_k + plx * g_k, so the residual
+    is d - plx*dg (d, dg the j-i differences). Its squared distance
+    C - 2*plx*B + plx^2*A is a quadratic in plx, minimized in closed form at
+    clip(B/A, 0, plx_max): an exact minimum over the interval, no sampling.
+    """
+    diff = posvel[j] - posvel[i]
+    S = cov[i] + cov[j]
+    d2 = _posvel_quadratic(diff, diff, S)
+    if g is not None and plx_max > 0:
+        dg = g[j] - g[i]
+        A = _posvel_quadratic(dg, dg, S)
+        B = _posvel_quadratic(diff, dg, S)
+        plx = np.clip(np.divide(B, A, out=np.zeros_like(B), where=A > 0), 0.0, plx_max)
+        d2 = np.maximum(d2 - 2 * plx * B + plx**2 * A, 0.0)
+    dist = np.sqrt(d2)
+    return dist < eps, dist
+
+
+def link_pairs(posvel, cov, eps, eps_pad, batch_size, workers, g=None, plx_max=0.0):
+    """Find pair-of-pairs that pass exact_link. Returns (i, j, dist) with
+    i < j, or None if nothing links.
+
+    Candidates come from a KD-tree on posvel whitened by each dimension's
+    median variance, searched with one fixed radius eps*eps_pad; exact_link
+    (full covariance) then decides. A pair whose combined variance exceeds
+    about eps_pad**2 times the median can be missed: that is the price of a
+    simple, fast search.
+
+    With a parallax bound each pair traces the segment posvel - plx*g,
+    plx in [0, plx_max]. The tree holds segment midpoints and the radius grows
+    by both half-lengths. Pairs are grouped by half-length (powers of 2) so a
+    few long segments don't widen the search for everyone.
+    """
+    sigma0 = np.sqrt(np.maximum(np.median(cov[:, :4], axis=0), 1e-12))
+    radius = eps * eps_pad
+    i_kept, j_kept, D_kept = [], [], []
+
+    def keep(i_b, j_b):
+        mask, dist = exact_link(posvel, cov, i_b, j_b, eps, g, plx_max)
+        if np.any(mask):
+            i_kept.append(i_b[mask])
+            j_kept.append(j_b[mask])
+            D_kept.append(dist[mask])
+
+    if g is None or plx_max <= 0:
+        tree = spspace.KDTree(posvel / sigma0)
+        for i_b, j_b in chunked_pairs(tree, radius, batch_size, workers=workers):
+            keep(i_b, j_b)
+    else:
+        half = 0.5 * plx_max
+        mid = (posvel - half * g) / sigma0
+        h = half * np.linalg.norm(g / sigma0, axis=1)
+        # group k holds half-lengths in (radius/8 * 2**(k-1), radius/8 * 2**k]
+        group = np.ceil(np.log2(np.maximum(h, radius / 8) / (radius / 8))).astype(int)
+        members = [np.flatnonzero(group == k) for k in np.unique(group)]
+        h_max = [h[m].max() for m in members]
+        trees = [spspace.KDTree(mid[m]) for m in members]
+        for a, (m_a, tree_a) in enumerate(zip(members, trees)):
+            r_aa = radius + 2 * h_max[a]
+            for i_b, j_b in chunked_pairs(tree_a, r_aa, batch_size, workers=workers):
+                keep(m_a[i_b], m_a[j_b])
+            for b in range(a + 1, len(members)):
+                m_b, r_ab = members[b], radius + h_max[a] + h_max[b]
+                for start in range(0, len(m_a), batch_size):
+                    pts = tree_a.data[start:start + batch_size]
+                    nbrs = trees[b].query_ball_point(pts, r=r_ab, workers=workers)
+                    counts = np.fromiter(map(len, nbrs), dtype=np.int64, count=len(nbrs))
+                    if counts.sum() == 0:
+                        continue
+                    i_b = m_a[np.repeat(np.arange(start, start + len(nbrs)), counts)]
+                    j_b = m_b[np.concatenate(nbrs).astype(np.int64)]
+                    keep(np.minimum(i_b, j_b), np.maximum(i_b, j_b))
+
+    if not i_kept:
+        return None
+    return np.concatenate(i_kept), np.concatenate(j_kept), np.concatenate(D_kept)

@@ -47,7 +47,7 @@ def plotter(data,header,img=None,outdir=None,tilename=None):
     ------
     """
     year = 365.2425
-    ref_date = 57388.0
+    ref_date = 57936.375  # Gaia DR4 epoch J2017.5 (highpm.utils.MJD_REF_DEFAULT)
     deg2mas = 3600000
 
     RA = header['RA']

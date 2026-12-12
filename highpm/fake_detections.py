@@ -21,7 +21,10 @@ if _REPO_ROOT not in sys.path:
 
 # Per-exposure completeness (m50, k, c) from the measured exposure depth. Exposures
 # missing from it get zero detection probability. Built by scripts/build_completeness_table.py.
-COMPLETENESS_CAT_PATH = os.path.join(_REPO_ROOT, "data", "delve.exposures.completeness.fits")
+# $HIGHPM_COMPLETENESS_CAT overrides it, e.g. for a table calibrated at another S/N cut.
+COMPLETENESS_CAT_PATH = os.environ.get(
+    "HIGHPM_COMPLETENESS_CAT",
+    os.path.join(_REPO_ROOT, "data", "delve.exposures.completeness.fits"))
 
 # Same exposure table detectionPacking.py takes via --exposures-file; its obsicrs
 # gives the parallax factors, so fakes share the real detections' PAR convention.
@@ -31,6 +34,7 @@ EXPOSURES_PATH = os.path.expanduser("~/gitrepos/pixmappy/pixmappy/data/delveExpo
 from highpm.gnomonic_converter import gnomonic_plate2sky, projectGnomonic
 from highpm.detection_packaging import get_healpix_center, parallax_factors, read_exposure_table
 from highpm.position_correction import TRAP_SHIFT_FLAG_MAS
+from highpm.utils import MJD_REF_DEFAULT
 
 rng = np.random.default_rng(42)
 
@@ -214,7 +218,7 @@ def generate_fake_detections(
     healpix: int,
     nside: int,
     output_file: str,
-    reference_epoch: float = 57388.0,
+    reference_epoch: float = MJD_REF_DEFAULT,
     exposures_file: str = EXPOSURES_PATH,
 ):
     """
@@ -379,7 +383,7 @@ def generate_fake_detections(
             x, y = wcs.toPix(ra_detections[sel, i], dec_detections[sel, i], c=trap_color[sel])
             trap_map = maps.getMap(maps.trapMapFor(int(exp), int(ccd)))
             shift_mas = trap_map.mas(x, y)
-            trap_removed[sel, i] = (shift_mas < 0) | (shift_mas > TRAP_SHIFT_FLAG_MAS)
+            trap_removed[sel, i] = np.abs(shift_mas) > TRAP_SHIFT_FLAG_MAS
 
     # A fake within BLEND_TOLERANCE_ARCSEC of a real detection in the same
     # exposure would be blended with it in practice, not a clean injection

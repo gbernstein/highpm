@@ -2,7 +2,7 @@
 
 n_detections: 5 # Minimum number of detections required to fit a proper motion
 
-mjd_ref: 57388.0 # Reference MJD for the data in days
+mjd_ref: 57936.375 # Reference MJD for fitted positions: Gaia DR4 epoch J2017.5 (JD 2457936.875)
 
 # ra0: 15.1083 # RA of the reference point in degrees
 # dec0: -33.7186 # Dec of the reference point in degrees
@@ -42,11 +42,14 @@ fast:
   eps: 2.0 # DBSCAN epsilon value
   min_dt: 0.8 # Minimum time difference in years
   shared_pairs: 0.51 # Maximum fraction of shared pairs to consider a group
+  plx_max: 1.0 # Parallax bound in arcsec for fast movers: two detection pairs link if some parallax in [0, plx_max] brings them within eps, and fast movers are fit with parallax flat in [0, plx_max] instead of fitting.parallax_prior. 0 = ignore parallax (old behavior).
   season_sample_frac: 1.0 # Randomly keep this fraction of detections per season before pairing (1.0 = disabled). Lower (e.g. 0.3) for healpixels where dense multi-epoch coverage blows up pair counts. Acts as an upper bound when pair_budget is also set.
   season_gap: 0.25 # Time gap (years) that starts a new season for season_sample_frac
   season_sample_seed: null # RNG seed for season_sample_frac subsampling; null = nondeterministic
   pair_budget: null # Target raw pairlength-pair count; if set, season_sample_frac is auto-lowered on the fly to land near this budget. e.g. 20000000. The frac actually used is recorded in the output FITS header (season_sample_frac_used, season_raw_pairs_est).
 
+  subpixel_threshold: 1000000 # If a healpixel has more than this many detections, run the fast-mover candidate search serially on padded nside=64 sub-pixels (recursively split to nside 512 if still too big) to bound peak memory; the final fit is done once. Recorded in the FITS header as subpixel_n_units / subpixel_max_nside.
+  subpixel_border_nside: 512 # Sub-pixel padding rule: a unit of nside N is padded with its children at this nside plus one ring of their neighbours (multiplier = this/N, min 1). 512 = packing's 32*16, so every unit's border has packing's width (~6.9').
 fastcheck:
   search_radius: 1.0 # Search radius in arcseconds around each fast mover's predicted (PM + parallax) track
   slow_pm_threshold: 50 # Proper motion threshold in mas/yr to consider a source as slow

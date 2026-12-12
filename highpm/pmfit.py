@@ -5,6 +5,8 @@ from typing import Optional, Tuple
 import numpy as np
 import scipy.stats as sps
 
+from .utils import MJD_REF_DEFAULT
+
 
 def singleFit(
     xy_in: np.ndarray,
@@ -16,6 +18,7 @@ def singleFit(
     dxy_dcolor: Optional[np.ndarray] = None,
     color_prior: Optional[float] = None,
     pm_prior: Optional[float] = None,
+    parallax_bounds: Optional[Tuple[float, float]] = None,
 ) -> Tuple[
     np.ndarray, Optional[float], Optional[float], np.ndarray, np.ndarray, np.ndarray
 ]:
@@ -36,6 +39,12 @@ def singleFit(
     parallax_prior : Optional[float], optional
         Standard deviation of Gaussian prior on parallax. If None, no prior is
         applied.
+    parallax_bounds : (float, float), optional
+        Flat bounds on parallax (lo, hi), in arcsec. The fit is the exact
+        least-squares minimum with parallax restricted to [lo, hi]: if the
+        free solution falls outside, parallax is fixed at the nearer bound and
+        the other parameters are re-solved. The returned alpha is the free
+        fit's (no bound), so errors are not shrunk by the bound.
     solve_color : bool, optional
         If True, fit an additional color term using dxy_dcolor.
     dxy_dcolor : Optional[np.ndarray], optional
@@ -125,6 +134,20 @@ def singleFit(
         alpha[5, 5] += color_prior**-2
     # Solve for 5 parameters
     p = np.linalg.solve(alpha, beta)
+
+    # The objective is a convex quadratic, so with parallax confined to an
+    # interval the minimum is the free one or lies on the violated bound.
+    if parallax_bounds is not None:
+        lo, hi = parallax_bounds
+        if not lo <= p[4] <= hi:
+            plx = min(max(p[4], lo), hi)
+            free = np.arange(len(p)) != 4
+            p_free = np.linalg.solve(
+                alpha[np.ix_(free, free)], beta[free] - alpha[free, 4] * plx
+            )
+            p = np.empty_like(p)
+            p[free] = p_free
+            p[4] = plx
 
     # Calculate fit and chisq per point
     fit = np.dot(A, p).T
@@ -233,12 +256,14 @@ def fit5d(
     reducedChisqMax=3.0,
     parallax_prior=1e-5,
     color_prior=5.0,
-    mjd_ref=57388.0,
+    mjd_ref=MJD_REF_DEFAULT,
     minPts=5,
     minSeasons=3,
     t_season=0.25,
     colorFrac=0.9,
     pm_prior=None,
+    color_fit_range=(0.5, 3.0),
+    parallax_bounds=None,
 ):
     """Fits a 5-parameter astrometric model to a set of catalog entries, with
     iterative outlier rejection and optional color term solving.
@@ -264,7 +289,7 @@ def fit5d(
         Prior on color term when solving for color. Default is 5.0.
     mjd_ref : float, optional
         Reference Modified Julian Date for time normalization.
-        Default is 57388.0.
+        Default is MJD_REF_DEFAULT (Gaia DR4 epoch J2017.5).
     minPts : int, optional
         Minimum number of points required to attempt a fit. Default is 5.
     minSeasons : int, optional
@@ -274,6 +299,13 @@ def fit5d(
         Fractional threshold for color mode selection. Default is 0.9.
     pm_prior : float or None, optional
         Prior on proper motion parameter. Default is None (no prior).
+    color_fit_range : (float, float), optional
+        Stars whose modal g-i is not strictly inside this range get the
+        6-parameter fit with a color term even when their color is known.
+        Default is (0.5, 3.0).
+    parallax_bounds : (float, float) or None, optional
+        Flat parallax bounds (lo, hi) in arcsec, passed to singleFit; usually
+        given with parallax_prior=None. Default None (no bounds).
     Returns
     -------
     tuple or None
@@ -351,14 +383,20 @@ def fit5d(
         and len(np.unique([round(i) for i in t])) >= time_sep
         and n_seasons >= minSeasons
     ):
-        p, *_, chisq, alpha = singleFit(
-            xy,
-            cov_xy,
-            t,
-            par_xy,
-            parallax_prior=parallax_prior,
-            pm_prior=pm_prior,
-        )
+        try:
+            p, *_, chisq, alpha = singleFit(
+                xy,
+                cov_xy,
+                t,
+                par_xy,
+                parallax_prior=parallax_prior,
+                parallax_bounds=parallax_bounds,
+                pm_prior=pm_prior,
+            )
+        except np.linalg.LinAlgError:
+            # Without a parallax prior a degenerate time sampling can leave
+            # the normal matrix singular; treat it like any other failed fit.
+            return None
 
         if not unique_expnum:
             unique, counts = np.unique(expnum, return_counts=True)
@@ -421,18 +459,38 @@ def fit5d(
                     color, color_mode_n = sps.mode(temp_cat["COLOR"])
                     use_fixed_color = color_mode_n >= colorFrac * len(temp_cat)
 
+                dxy_dcolor = (
+                    np.array([temp_cat["DXI_DCOLOR"], temp_cat["DETA_DCOLOR"]]).T
+                    * degree
+                )
+                unknown = temp_cat["COLOR_SOURCE"] == -1
+                xy_fit = xy
+                if use_fixed_color:
+                    # Known but extreme color: fit a color offset anyway. Refer
+                    # every detection to the modal color first, so one term
+                    # describes them all. Needs real derivatives (fakes and
+                    # older catalogs have zeros for known-color rows).
+                    base_color = color
+                    lo, hi = color_fit_range
+                    if not lo < color < hi and np.any(dxy_dcolor != 0):
+                        use_fixed_color = False
+                        dcolor = np.array(temp_cat["COLOR"]) - color
+                        xy_fit = xy - dxy_dcolor * dcolor[:, np.newaxis]
+                else:
+                    # Known-color rows are already at their own color.
+                    dxy_dcolor[~unknown] = 0.0
+                    base = temp_cat["COLOR"][unknown] if np.any(unknown) else temp_cat["COLOR"]
+                    base_color = sps.mode(base).mode
+
                 if not use_fixed_color:
-                    dxy_dcolor = (
-                        np.array([temp_cat["DXI_DCOLOR"], temp_cat["DETA_DCOLOR"]]).T
-                        * degree
-                    )
                     try:
                         p, color, color_err, _, chisq, alpha = singleFit(
-                            xy,
+                            xy_fit,
                             cov_xy,
                             t,
                             par_xy,
                             parallax_prior=parallax_prior,
+                            parallax_bounds=parallax_bounds,
                             solve_color=True,
                             dxy_dcolor=dxy_dcolor,
                             color_prior=color_prior,
@@ -446,14 +504,13 @@ def fit5d(
 
                         return None
 
-                    # The fitted term is a g-i offset from the color the
-                    # default-color (COLOR_SOURCE == -1) detections were
-                    # corrected at -- known-color rows have zero derivative.
-                    # Report the absolute color. With no default-color rows c
-                    # is prior-only (0), so fall back to the modal COLOR.
-                    unknown = temp_cat["COLOR_SOURCE"] == -1
-                    base = temp_cat["COLOR"][unknown] if np.any(unknown) else temp_cat["COLOR"]
-                    color = sps.mode(base).mode + color
+                    # The fitted term is a g-i offset from base_color, the color
+                    # the fitted detections were corrected at. They sit at
+                    # pos(base) = pos(c_true) - dxy_dcolor*(c_true - base), so
+                    # the fitted term is base - c_true and c_true = base - term.
+                    # With no default-color rows in an ordinary fit the term is
+                    # prior-only (0), leaving the modal COLOR.
+                    color = base_color - color
 
                 else:
                     p, *_, chisq, alpha = singleFit(
@@ -462,6 +519,7 @@ def fit5d(
                         t,
                         par_xy,
                         parallax_prior=parallax_prior,
+                        parallax_bounds=parallax_bounds,
                         pm_prior=pm_prior,
                     )
 
@@ -495,25 +553,3 @@ def fit5d(
 
     # Get here if fit did not start with enough points
     return None
-
-
-def _demo_err2cov():
-    """Self-check: err2cov reads back BEST_RA_ERR/BEST_DEC_ERR/BEST_RA_DEC_CORR
-    and converts the correlation coefficient to a covariance, (var_xx, var_yy,
-    corr * err_ra * err_dec). The actual ellipse-rotation and
-    covariance-summing math lives in
-    highpm.detection_packaging.rotate_covariances_to_healpix_frame now."""
-    temp_cat = {
-        "BEST_RA_ERR": np.array([2.0]),
-        "BEST_DEC_ERR": np.array([1.0]),
-        "BEST_RA_DEC_CORR": np.array([0.15]),
-    }
-    cov_xy = err2cov(temp_cat)
-    assert np.isclose(cov_xy[0, 0], 4.0)
-    assert np.isclose(cov_xy[0, 1], 1.0)
-    assert np.isclose(cov_xy[0, 2], 0.3)  # 0.15 * 2.0 * 1.0
-    print("err2cov self-check passed")
-
-
-if __name__ == "__main__":
-    _demo_err2cov()

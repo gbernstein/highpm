@@ -109,7 +109,7 @@ def main():
             density_config.setdefault("dec0", cat_header["dec0"])
             wanted = ["FLAGS", "IMAFLAGS_ISO", "SPREAD_MODEL", "SPREADERR_MODEL",
                       "TRAP_FLAG", "EXPNUM", "MJD", "BEST_RA", "BEST_DEC",
-                      "BEST_RA_ERR", "BEST_DEC_ERR", "BEST_RA_DEC_CORR"]
+                      "BEST_RA_ERR", "BEST_DEC_ERR", "BEST_RA_DEC_CORR", "XI", "ETA", "BAND"]
             available = fitsio.FITS(catalog)[1].get_colnames()
             clean_cols = fitsio.read(
                 catalog, columns=[c for c in wanted if c in available], ext=1
@@ -118,8 +118,13 @@ def main():
             density = default_density(n_real, nside)
             print(f"Auto injection density: {density:.0f}/deg^2 (~1/32 cleaned real det density)")
         star_cat = f"{base}fake_stars_hp{healpix:05d}.fits"
-        generate_fake_star_catalog(density, healpix, nside, star_cat)
-        generate_fake_detections(star_cat, catalog, healpix, nside, fake_det)
+        with open(args.config, "r") as f:
+            plx_max = (yaml.safe_load(f).get("fast") or {}).get("plx_max")
+        generate_fake_star_catalog(density, healpix, nside, star_cat, plx_max=plx_max)
+        with open(args.config, "r") as f:
+            mjd_ref = yaml.safe_load(f)["mjd_ref"]
+        generate_fake_detections(star_cat, catalog, healpix, nside, fake_det,
+                                 reference_epoch=mjd_ref)
 
     if "real" in runs:
         run_pm(args.config, catalog, f"{base}real_PM_hp{healpix:05d}.fits")

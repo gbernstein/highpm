@@ -187,6 +187,17 @@ def fast_checker(cat, fast_cat, slow_cat, fitter, config, raw_cat=None, cat_idx=
     raw_cat/cat_idx (uncleaned catalog and the cleaned->raw row map) enable the
     stationary-counterpart guard when fastcheck.stationary_min_hits is set."""
 
+    # Same parallax rule as the fast-mover search (fast.plx_max): the
+    # clustering links and the refits use parallax flat in [0, plx_max]
+    # instead of the Gaussian fitting.parallax_prior.
+    plx_max = float((config.get("fast") or {}).get("plx_max", 0.0) or 0.0)
+    if plx_max > 0:
+        config = dict(config)
+        config["fastcheck"] = dict(config["fastcheck"], plx_max=plx_max)
+        config["fitting"] = dict(
+            config["fitting"], parallax_prior=None, parallax_bounds=(0.0, plx_max)
+        )
+
     mjd = np.unique(cat["MJD"])
 
     print("Building per-epoch trees for detections...")
@@ -201,8 +212,8 @@ def fast_checker(cat, fast_cat, slow_cat, fitter, config, raw_cat=None, cat_idx=
             trees,
             star["xi"],
             star["eta"],
-            star["pmra"],
-            star["pmdec"],
+            star["pmxi"],
+            star["pmeta"],
             star["parallax"],
             mjd,
             config,
