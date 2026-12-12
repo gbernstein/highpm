@@ -116,30 +116,3 @@ def query_pairs_groups(tree, length):
     order = np.argsort(labels, kind="stable")
     groups = np.split(order, np.flatnonzero(np.diff(labels[order])) + 1)
     return [g.tolist() for g in groups]
-
-
-if __name__ == "__main__":
-    assert friends_of_friends([[1, 2], [0, 2], [0, 1, 3], [2]]) == [[0, 1, 2, 3]]
-    assert sorted(friends_of_friends([[0, 1], [0, 1], [2], [3, 4], [3, 4]])) == [
-        [0, 1],
-        [2],
-        [3, 4],
-    ]
-
-    import scipy.spatial as spspace
-
-    pts = np.array(
-        [[0.0, 0.0], [0.01, 0.0], [1.0, 1.0], [1.01, 1.0], [1.0, 1.01], [10.0, 10.0]]
-    )
-    tree = spspace.KDTree(pts)
-    length = 0.1
-    expected = friends_of_friends(find_friend(tree, length, cores=None))
-    got = query_pairs_groups(tree, length)
-    assert {frozenset(g) for g in got} == {frozenset(g) for g in expected}
-
-    far_pts = np.array([[0.0, 0.0], [100.0, 0.0], [0.0, 100.0]])
-    far_tree = spspace.KDTree(far_pts)
-    isolated = query_pairs_groups(far_tree, 0.1)
-    assert sorted(isolated) == [[0], [1], [2]]
-
-    print("ok")

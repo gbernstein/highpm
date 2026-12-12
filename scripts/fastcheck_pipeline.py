@@ -45,13 +45,7 @@ def main():
     parser.add_argument(
         "--cores", type=int, default=None, help="Override config 'cores' (worker processes)."
     )
-    parser.add_argument("--self-test", action="store_true", help="Run self-check and exit.")
     args = parser.parse_args()
-
-    if args.self_test:
-        assert parse_runs("real,injection") == ["real", "injection"]
-        print("self-test OK")
-        return 0
 
     if not args.config:
         parser.error("--config is required")

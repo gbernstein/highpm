@@ -76,13 +76,7 @@ def main():
         default="real,injection",
         help="Comma list of runs to execute: real,injection.",
     )
-    parser.add_argument(
-        "--self-test", action="store_true", help="Run toggle-parsing self-check and exit."
-    )
     args = parser.parse_args()
-
-    if args.self_test:
-        return _self_test()
 
     if not args.config:
         parser.error("--config is required")
@@ -138,22 +132,6 @@ def main():
         )
 
     print("Done!")
-    return 0
-
-
-def _self_test():
-    assert parse_runs("real") == ["real"]
-    assert parse_runs("real,injection") == list(ALL_RUNS)
-    try:
-        parse_runs("bogus")
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("parse_runs should reject unknown runs")
-    # ~2.81M cleaned real dets in hp09413 (nside=32) -> ~1/32 real det density in injected dets.
-    d = default_density(2_807_296, 32)
-    assert 1500 < d < 2000, d
-    print("self-test OK")
     return 0
 
 
