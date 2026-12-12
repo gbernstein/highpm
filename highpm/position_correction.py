@@ -7,14 +7,15 @@ import h5py
 import numpy as np
 import numpy.lib.recfunctions as rfn
 import pixmappy as pm
+from pixmappy.decaminfo import REF_COLOR
 
 from highpm.crossmatch import mutual_nearest_neighbor
-from highpm.gnomonic_converter import projectGnomonic
+from highpm.gnomonic_converter import gnomonic_plate2sky, projectGnomonic
 
 MIN_ID_MATCH_FRACTION = 0.5  # below this (or on a join_by error), fall back to RA/Dec matching
 POSITION_MATCH_TOLERANCE = 1.0  # arcsec, for the RA/Dec fallback match
 COLOR_DERIVATIVE_STEP = 0.01  # mag, full width of the symmetric finite-difference step
-TRAP_SHIFT_FLAG_MAS = 5.0  # flag detections whose pixmappy charge trap shift exceeds this (mas)
+TRAP_SHIFT_FLAG_MAS = 3.0  # flag detections whose pixmappy charge trap shift exceeds this (mas)
 
 
 def loadSkim(filename):
@@ -49,21 +50,42 @@ def loadSkim(filename):
     return data, header
 
 
+def applyExposureColorTerm(ra, dec, dColor, colorU, colorV, ra0, dec0):
+    """Apply a GPR exposure's single color term, u -= colorU * dColor (likewise
+    v), where u, v are tangent-plane arcsec about (ra0, dec0) and dColor is
+    color - REF_COLOR. Returns the shifted (ra, dec) in degrees."""
+    xi, eta, *_ = projectGnomonic(ra, dec, np.zeros_like(ra), np.zeros_like(ra), ra0, dec0)
+    xi = xi - colorU * dColor / 3600.0
+    eta = eta - colorV * dColor / 3600.0
+    return gnomonic_plate2sky(xi, eta, ra0, dec0)
+
+
+def _readGPRFile(filename):
+    """Read a GPR catalog (.hdf5 from GPR3 on, .fits before) into a structured
+    array plus a header dict with upper-case keys, as the FITS headers had."""
+    columns = ["id", "new_rd", "cov_model", "color_source", "color"]
+    if filename.endswith(".hdf5"):
+        with h5py.File(filename, "r") as f:
+            dset = f["__astropy_table__"]
+            data = dset.fields(columns)[:]
+            # Metadata is the dataset's HDF5 attributes: lower-case keys, plus
+            # non-scalar entries (rescolor) that can't go into the output FITS
+            # header -- keep scalars only.
+            header = {
+                k.upper(): (v.item() if isinstance(v, np.generic) else v)
+                for k, v in dset.attrs.items()
+                if np.ndim(v) == 0
+            }
+        return data, header
+    data = fitsio.read(filename, ext=1, columns=columns)
+    return data, fitsio.read_header(filename, ext=1)
+
+
 def loadGPR(filename):
     if not os.path.exists(filename):
         raise FileNotFoundError(f"File {filename} does not exist.")
 
-    data: np.ndarray = fitsio.read(
-        filename,
-        ext=1,
-        columns=[
-            "id",
-            "new_rd",
-            "cov_model",
-            "color_source",
-            "color",
-        ],
-    )
+    data, header = _readGPRFile(filename)
 
     data = data[(data["cov_model"][:, 0, 0] > 0.0) & (data["cov_model"][:, 1, 1] > 0.0)]
 
@@ -117,7 +139,9 @@ def loadGPR(filename):
     newData["COLOR_SOURCE"] = data["color_source"]
     newData["COLOR"] = data["color"]
 
-    header = fitsio.read_header(filename, ext=1)
+    # new_rd already includes the exposure's single fitted color term (GPR applies
+    # color_u/color_v to xieta, and new_rd = xieta - uv_model), so don't apply it
+    # again here. sky2bestSky still needs it for the color derivative.
     return newData, header
 
 
@@ -133,17 +157,19 @@ def getGPRFile(expnum, gprPath="./"):
     """
     Locate a GPR file for a given exposure.
 
-    New convention: files are named like 'gpr_*{expnum:07d}_{band}.fits'.
-    If multiple bands exist for the same exposure, prefer a deterministic band order.
+    New convention: files are named like 'gpr_*{expnum:07d}_{band}.hdf5' (GPR3
+    on) or '.fits' (earlier runs); if both exist, the .hdf5 wins. If multiple
+    bands exist for the same exposure, prefer a deterministic band order.
     gprPath may be a single directory or a list of directories to search.
     """
     gprPaths = [gprPath] if isinstance(gprPath, str) else gprPath
 
-    # Match any band suffix
+    # Match any band suffix; .hdf5 globbed first so it wins the by_band slot
     matches = [
         m
+        for ext in ("hdf5", "fits")
         for path in gprPaths
-        for m in glob.glob(os.path.join(path, f"gpr*_*{expnum:07d}_*.fits"))
+        for m in glob.glob(os.path.join(path, f"gpr*_*{expnum:07d}_*.{ext}"))
     ]
     if not matches:
         # Fall back to legacy naming without band (older data sets)
@@ -164,8 +190,8 @@ def getGPRFile(expnum, gprPath="./"):
     by_band = {}
     for path in matches:
         base = os.path.basename(path)
-        # Expect ..._{band}.fits at the end; capture band robustly and case-insensitively
-        m = re.search(r"_([A-Za-z]+)\.fits$", base, re.IGNORECASE)
+        # Expect ..._{band}.{fits,hdf5} at the end; capture band robustly and case-insensitively
+        m = re.search(r"_([A-Za-z]+)\.(?:fits|hdf5)$", base, re.IGNORECASE)
         band = m.group(1).lower() if m else None
         if band and band not in by_band:
             by_band[band] = path
@@ -183,7 +209,8 @@ def matchGPRToSkimByPosition(gprData, skimData, tolerance=POSITION_MATCH_TOLERAN
     arcsec tolerance) instead of by (OBJECT_NUMBER, CCDNUM) id."""
     ra1, dec1 = gprData["NEW_RA"], gprData["NEW_DEC"]
     ra2, dec2 = skimData["ALPHAWIN_J2000"], skimData["DELTAWIN_J2000"]
-    ra0, dec0 = np.mean(ra1), np.mean(dec1)
+    # Any point in the field works as tangent point; a mean RA fails across RA=0.
+    ra0, dec0 = ra1[0], dec1[0]
 
     xi1, eta1, *_ = projectGnomonic(ra1, dec1, np.zeros_like(ra1), np.zeros_like(ra1), ra0, dec0)
     xi2, eta2, *_ = projectGnomonic(ra2, dec2, np.zeros_like(ra2), np.zeros_like(ra2), ra0, dec0)
@@ -234,7 +261,7 @@ def matchGPRToSkim(gprData, skimData):
     return matchGPRToSkimByPosition(gprData, skimData)
 
 
-def sky2bestSky(matchedSkimGPRData, expnum, ra0, dec0):
+def sky2bestSky(matchedSkimGPRData, expnum, ra0, dec0, colorU=0.0, colorV=0.0):
     maps = pm.DelveMaps()
 
     # delveExposures.hdf5 is an astropy Table dumped to a single compound dataset.
@@ -298,8 +325,9 @@ def sky2bestSky(matchedSkimGPRData, expnum, ra0, dec0):
         # position -- no detection-level position remap is needed here. The
         # same listed color is what we center the finite-difference color
         # derivative on below, so it's evaluated at the same color the GPR fit
-        # actually used, not a coadd-derived stand-in.
-        hasKnownColor = matchedSkimGPRData["COLOR_SOURCE"] != -1
+        # actually used, not a coadd-derived stand-in. The exposure's single
+        # GPR color term (colorU/colorV, already included in new_rd by the GPR
+        # fit) is linear in color, so it adds a constant to the derivative.
         centerColor = matchedSkimGPRData["COLOR"]
 
         new_ra = matchedSkimGPRData["NEW_RA"]
@@ -356,10 +384,16 @@ def sky2bestSky(matchedSkimGPRData, expnum, ra0, dec0):
             cMinus = centerColor[iUse] - COLOR_DERIVATIVE_STEP / 2.0
             raPlus, decPlus = wcs.toSky(x, y, c=cPlus)
             raMinus, decMinus = wcs.toSky(x, y, c=cMinus)
+            raPlus, decPlus = applyExposureColorTerm(
+                raPlus, decPlus, cPlus - REF_COLOR, colorU, colorV, ra0, dec0
+            )
+            raMinus, decMinus = applyExposureColorTerm(
+                raMinus, decMinus, cMinus - REF_COLOR, colorU, colorV, ra0, dec0
+            )
 
             xwin[iUse] = x
             ywin[iUse] = y
-            dRAdColor[iUse] = (raPlus - raMinus) / COLOR_DERIVATIVE_STEP
+            dRAdColor[iUse] = ((raPlus - raMinus + 180.0) % 360.0 - 180.0) / COLOR_DERIVATIVE_STEP
             dDECdColor[iUse] = (decPlus - decMinus) / COLOR_DERIVATIVE_STEP
 
         tempData["MJD"] = mjd
@@ -369,17 +403,14 @@ def sky2bestSky(matchedSkimGPRData, expnum, ra0, dec0):
         tempData["NEW_YWIN_IMAGE"] = ywin
         tempData["BEST_RA"] = matchedSkimGPRData["NEW_RA"]
         tempData["BEST_DEC"] = matchedSkimGPRData["NEW_DEC"]
-        # Rows with a known color already had it used in the GPR fit, so
-        # there's no remaining color ambiguity to model. Only rows that fell
-        # back to the default color get a real (nonzero) derivative.
-        tempData["DRA_DCOLOR"] = np.where(hasKnownColor, 0.0, dRAdColor)
-        tempData["DDEC_DCOLOR"] = np.where(hasKnownColor, 0.0, dDECdColor)
+        # Stored for every row. pmfit.fit5d ignores it for known-color rows
+        # (COLOR_SOURCE != -1) unless the star's color is extreme.
+        tempData["DRA_DCOLOR"] = dRAdColor
+        tempData["DDEC_DCOLOR"] = dDECdColor
         tempData["TRAP_SHIFT_MAS"] = trapShiftMas
-        # -100 is CCD57's parallel-trap sentinel (unreliable, not "small"), so
-        # it must flag too, not just large positive shifts.
-        tempData["TRAP_FLAG"] = (
-            (trapShiftMas < 0) | (trapShiftMas > TRAP_SHIFT_FLAG_MAS) | singletonFlag
-        )
+        # True = in a charge trap: clean_cat removes these detections. Shifts
+        # are >= 0 except CCD57's -100 parallel-trap sentinel, which |.| flags too.
+        tempData["TRAP_FLAG"] = (np.abs(trapShiftMas) > TRAP_SHIFT_FLAG_MAS) | singletonFlag
 
     updatedSkimGPRData = rfn.merge_arrays(
         [matchedSkimGPRData, tempData],
@@ -415,6 +446,8 @@ def process_exposure(expnum, skimsPath, gprPath, outputPath):
             expnum,
             gprHeader["RA0"],
             gprHeader["DEC0"],
+            gprHeader.get("COLOR_U", 0.0),
+            gprHeader.get("COLOR_V", 0.0),
         )
     except ValueError as e:
         # e.g. pixmappy has no WCS solution for this exposure -- a permanent

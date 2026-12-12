@@ -45,8 +45,8 @@ if __name__ == "__main__":
         required=True,
         nargs="+",
         help=(
-            "One or more directories/glob prefixes for GPR FITS files named like "
-            "'gpr_*{expnum:07d}_<band>.fits' (e.g., gpr_something_1234567_r.fits)."
+            "One or more directories/glob prefixes for GPR files named like "
+            "'gpr_*{expnum:07d}_<band>.hdf5' or '.fits' (e.g., gpr_0160774_g.hdf5)."
         ),
     )
     parser.add_argument(
@@ -125,16 +125,19 @@ if __name__ == "__main__":
                 except ValueError:
                     pass
 
-        # GPR files look like: gpr_*{expnum:07d}_<band>.fits
-        # Extract 7-digit expnum immediately before the _<band>.fits suffix
+        # GPR files look like: gpr_*{expnum:07d}_<band>.{hdf5,fits}
+        # Extract 7-digit expnum immediately before the _<band>.<ext> suffix
         # and accept common DES bands [g,r,i,z].
         gpr_files = [
-            f for gpr_path in gpr_paths for f in glob(os.path.join(gpr_path, "gpr*_*.fits"))
+            f
+            for gpr_path in gpr_paths
+            for ext in ("hdf5", "fits")
+            for f in glob(os.path.join(gpr_path, f"gpr*_*.{ext}"))
         ]
         gpr_expnums = set()
         for f in gpr_files:
             bn = os.path.basename(f)
-            m = re.search(r"(\d{7})(?=_[griz]\.fits$)".replace(" ", ""), bn)
+            m = re.search(r"(\d{7})(?=_[griz]\.(?:fits|hdf5)$)".replace(" ", ""), bn)
             if m:
                 try:
                     gpr_expnums.add(int(m.group(1)))
@@ -147,7 +150,7 @@ if __name__ == "__main__":
             )
         if not gpr_expnums:
             raise SystemExit(
-                "No GPR exposures found. Checked pattern 'gpr_*_<band>.fits' under gpr-path."
+                "No GPR exposures found. Checked pattern 'gpr_*_<band>.{hdf5,fits}' under gpr-path."
             )
 
         # Intersection to ensure both inputs exist per exposure
