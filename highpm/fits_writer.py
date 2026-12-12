@@ -14,7 +14,7 @@ import fitsio
 import numpy as np
 
 from ._version import __version__
-from .gnomonic_converter import gnomonic_plate2sky
+from .gnomonic_converter import gnomonic_plate2sky, jacobianGnomonic
 
 
 def insert_header(file, config, mtype):
@@ -34,6 +34,22 @@ def insert_header(file, config, mtype):
     return
 
 
+def tangent_pm_to_radec(xi, eta, pm_xy, cov, dec0):
+    """Rotate fitted tangent-plane proper motions into the local
+    (RA*cos(dec), Dec) basis at each star.
+
+    xi, eta are in degrees about a tangent point at declination dec0. pm_xy is
+    (N, 2) and cov is (N, 5, 5) in (xi, eta, pm_xi, pm_eta, parallax) order;
+    units are preserved. Only the proper-motion axes change, so position
+    covariances stay in (xi, eta), matching the xi/eta columns.
+    """
+    jinv = np.linalg.inv(jacobianGnomonic(np.column_stack((xi, eta)), dec0))
+    pm = np.einsum("nab,nb->na", jinv, pm_xy)
+    t = np.tile(np.eye(5), (len(jinv), 1, 1))
+    t[:, 2:4, 2:4] = jinv
+    return pm, t @ cov @ t.transpose(0, 2, 1)
+
+
 def insert_movers(pm_arr, file, mtype, config):
 
     column_dtypes = [
@@ -46,6 +62,8 @@ def insert_movers(pm_arr, file, mtype, config):
         ("pm", "f8"),
         ("pmra", "f8"),
         ("pmdec", "f8"),
+        ("pmxi", "f8"),
+        ("pmeta", "f8"),
         ("parallax", "f8"),
         ("chisqTotal", "f8"),
         ("dof", "i4"),
@@ -93,8 +111,13 @@ def insert_movers(pm_arr, file, mtype, config):
     print(f"Using user-specified projection center: RA={ra0}, Dec={dec0}")
 
     ra, dec = gnomonic_plate2sky(xi, eta, ra0, dec0)
-    pmra = 1000 * p_fits[:, 2]
-    pmdec = 1000 * p_fits[:, 3]
+    # pmra/pmdec and the c_v* columns are true sky-basis values; pmxi/pmeta keep
+    # the fitted tangent-plane velocities for tracks predicted in (xi, eta).
+    pmxi = 1000 * p_fits[:, 2]
+    pmeta = 1000 * p_fits[:, 3]
+    pm_radec, cov = tangent_pm_to_radec(xi, eta, p_fits[:, 2:4], cov, dec0)
+    pmra = 1000 * pm_radec[:, 0]
+    pmdec = 1000 * pm_radec[:, 1]
     pm = np.hypot(pmra, pmdec)
     parallax = p_fits[:, 4]
 
@@ -142,6 +165,8 @@ def insert_movers(pm_arr, file, mtype, config):
         pm,
         pmra,
         pmdec,
+        pmxi,
+        pmeta,
         parallax,
         chisqTotal,
         dof,

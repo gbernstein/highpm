@@ -36,25 +36,15 @@ def gnomonic_plate2sky(xi, eta, ra0, dec0):
 
     xi_rad = np.radians(xi)
     eta_rad = np.radians(eta)
+    sin_d0 = np.sin(np.radians(dec0))
+    cos_d0 = np.cos(np.radians(dec0))
 
-    ra0_rad = np.radians(ra0)
-    dec0_rad = np.radians(dec0)
-
-    rho = np.hypot(xi_rad, eta_rad)
-    c = np.arctan(rho)
-
-    ra_rad = ra0_rad + np.arctan(
-        xi_rad
-        * np.sin(c)
-        / (rho * np.cos(dec0_rad) * np.cos(c) - eta_rad * np.sin(dec0_rad) * np.sin(c))
+    # arctan2 keeps the right branch for points across the pole; % 360 keeps RA
+    # in [0, 360) for fields straddling RA=0.
+    ra = (ra0 + np.degrees(np.arctan2(xi_rad, cos_d0 - eta_rad * sin_d0))) % 360.0
+    dec = np.degrees(
+        np.arcsin((sin_d0 + eta_rad * cos_d0) / np.sqrt(1.0 + xi_rad**2 + eta_rad**2))
     )
-
-    dec_rad = np.arcsin(
-        np.cos(c) * np.sin(dec0_rad) + eta_rad * np.sin(c) * np.cos(dec0_rad) / rho
-    )
-
-    ra = np.degrees(ra_rad)
-    dec = np.degrees(dec_rad)
 
     return ra, dec
 
@@ -154,3 +144,40 @@ def gnomonicJacobian(ra, dec, ra0, dec0):
     _, _, dxi_dra, deta_dra = projectGnomonic(ra, dec, ones, zeros, ra0, dec0)
     _, _, dxi_ddec, deta_ddec = projectGnomonic(ra, dec, zeros, ones, ra0, dec0)
     return dxi_dra, dxi_ddec, deta_dra, deta_ddec
+
+
+def jacobianGnomonic(uv, dec0):
+    """Return the jacobian derivative matrix of gnomonic (u,v) w.r.t.
+    (RA*cos(dec), dec), with both quantities in degrees.
+
+    Arguments:
+    `uv`: (N,2) array of equatorially aligned gnomonic coords, in degrees.
+    `dec0`: declination of the center of gnomonic projection, in degrees.
+    Returns: (N,2,2) array giving d(u,v)/d(RA*cos(dec),dec) at each input
+    location.
+    """
+    deg2rad = np.pi / 180.0
+    cd = np.cos(dec0 * deg2rad)
+    sd = np.sin(dec0 * deg2rad)
+    u = uv[:, 0] * deg2rad
+    v = uv[:, 1] * deg2rad
+
+    P = cd - v * sd
+    S = sd + v * cd
+    Q = np.sqrt(u * u + P * P)
+    out = np.zeros((uv.shape[0], 2, 2), dtype=float)
+    # du/dRA
+    out[:, 0, 0] = (1 + u * u) * cd - v * sd
+    # dv/dRA
+    out[:, 1, 0] = u * S
+    # Get 1/cos(dec) term
+    tmp = 1 + u * u + v * v
+    invcos = np.sqrt(tmp) / Q
+    out[:, :, 0] *= invcos[:, np.newaxis]
+
+    # du/ddec
+    out[:, 0, 1] = -tmp * u * sd / Q
+    # dv/ddec
+    out[:, 1, 1] = tmp * P / Q
+
+    return out
