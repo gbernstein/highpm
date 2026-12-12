@@ -1,3 +1,55 @@
+"""Pack per-exposure detections into one cleaned catalog per healpixel.
+
+Usage
+-----
+python scripts/detectionPacking.py --exposures-file delveExposures.hdf5 \\
+    --detection-path PositionCorrected/ --output-path HealpixDetectionCatalog/ \\
+    --healpix 9413
+
+Inputs
+------
+--exposures-file : pixmappy exposure table (FITS or HDF5)
+    expnum            match to detection files
+    ra, dec | pole    pointing; keeps exposures in the healpixel or its 8 neighbours
+    obsicrs           observatory position (AU) -> PAR_XI, PAR_ETA
+--detection-path/position_corrected_<EXPNUM>.fits : positionCorrection output
+    header RA0, DEC0  GPR tangent point, used to rotate the GPR covariance
+    BEST_RA, BEST_DEC                          membership cut; -> XI, ETA
+    BEST_RA_ERR, BEST_DEC_ERR, BEST_RA_DEC_CORR  GPR covariance; must be > 0
+    ERRAWIN_WORLD, ERRBWIN_WORLD, ERRTHETAWIN_J2000  added to covariance, dropped
+    FLUX_PSF, FLUXERR_PSF                      S/N >= --snr-threshold
+    MJD                                        must be > 0
+    DRA_DCOLOR, DDEC_DCOLOR                    -> DXI_DCOLOR, DETA_DCOLOR
+    all other columns                          passed through
+
+Output
+------
+--output-path/cleaned_detections_hpNNNNN.fits
+    header ra0, dec0 (healpixel center = XI/ETA tangent point), nside, subside.
+    Rows: detections in the healpixel plus a ~6.9' border (overlaps neighbours).
+    Read by the PM code (pm_setup.PM_COLUMNS):
+    XI, ETA (deg)            positions for linking and fitting
+    MJD                      epochs, seasons, monthly thinning
+    PAR_XI, PAR_ETA (AU)     parallax factors, recomputed here about ra0/dec0
+    BEST_RA_ERR, BEST_DEC_ERR (arcsec), BEST_RA_DEC_CORR
+                             total GPR + ERRWIN covariance in (xi, eta), replaced here
+    DXI_DCOLOR, DETA_DCOLOR  colour term (deg/mag)
+    COLOR, COLOR_SOURCE      fixed vs fitted colour (-1 = default colour)
+    BEST_RA, BEST_DEC        exclusion regions only
+    EXPNUM                   added here; thinning, per-exposure logic
+    BAND                     per-band counts in the PM output
+    FLAGS, IMAFLAGS_ISO, SPREAD_MODEL, SPREADERR_MODEL, TRAP_FLAG
+                             quality cuts (cat_reader.clean_cat)
+    Not used by the PM code: ID (= row index; the PM output links rows by
+    index), OBJECT_NUMBER, CCDNUM, *WIN_IMAGE, FLUX*, DRA/DDEC_DCOLOR,
+    TRAP_SHIFT_MAS, ALPHAWIN/DELTAWIN_J2000.
+
+Notes
+-----
+positionCorrection keeps ALPHAWIN/DELTAWIN_J2000 only when its GPR-skim ID
+match succeeds. A mix of the two schemas in one healpixel breaks the concatenate.
+"""
+
 import argparse
 import os
 import re
@@ -7,6 +59,7 @@ from glob import glob
 import fitsio
 import numpy as np
 import numpy.lib.recfunctions as rfn
+from astropy.table import Table
 
 # Ensure project root is importable when running this script directly
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -16,52 +69,29 @@ if _REPO_ROOT not in sys.path:
 
 from highpm.detection_packaging import (
     concatenate_detections,
+    exposure_radec,
     get_exposures_near_healpix,
     get_healpix_center,
     healpix_membership_mask,
-    parallax_factors as _parallax_factors,
+    parallax_factors,
     rotate_covariances_to_healpix_frame,
 )
 from highpm.gnomonic_converter import projectGnomonic
 
-"""
-Command-line wrapper that orchestrates argument parsing and calls the detection
-packaging functions in highpm.detection_packaging.
-"""
-
-
-def _radec_from_table(tab):
-    """(expnum, ra_deg, dec_deg) from an exposure table, case-insensitively.
-
-    Old y6a1 FITS stores ra/dec columns; pixmappy v2 delveExposures.hdf5 stores
-    the pointing as 'pole' = [ra, dec] (deg). astropy reads both file formats.
-    """
-    col = {c.lower(): c for c in tab.colnames}
-    expnum = np.array(tab[col["expnum"]], dtype="i8")
-    if "ra" in col and "dec" in col:
-        ra = np.array(tab[col["ra"]], dtype="f8")
-        dec = np.array(tab[col["dec"]], dtype="f8")
-    else:
-        pole = np.array(tab[col["pole"]], dtype="f8")  # (N, 2) = [ra, dec] deg
-        ra, dec = pole[:, 0], pole[:, 1]
-    return expnum, ra, dec
-
 
 def _self_test():
-    from astropy.table import Table
-
+    """Check both exposure-table schemas and the parallax-factor sign."""
     fits_like = Table({"expnum": [1, 2], "ra": [10.0, 20.0], "dec": [-30.0, -40.0]})
     hdf5_like = Table({"expnum": [1, 2], "pole": [[10.0, -30.0], [20.0, -40.0]]})
     for t in (fits_like, hdf5_like):
-        e, r, d = _radec_from_table(t)
+        e, r, d = exposure_radec(t)
         assert list(e) == [1, 2] and list(r) == [10.0, 20.0] and list(d) == [-30.0, -40.0]
 
-    # Observatory along +x (ra=0, dec=0): no parallax shift at the (0, 0)
-    # tangent point; at (90, 0) it's -obs . e_xi = -(-1) = +1 in xi.
+    # Observatory along +x: zero shift at (0, 0); +1 in xi at (90, 0).
     par_tab = Table({"expnum": [7, 3], "obsicrs": [[1.0, 0.0, 0.0], [0.0, 0.0, 1.0]]})
-    px, pe = _parallax_factors(par_tab, np.array([7, 7, 3]), 0.0, 0.0)
+    px, pe = parallax_factors(par_tab, np.array([7, 7, 3]), 0.0, 0.0)
     assert np.allclose(px, [0.0, 0.0, 0.0]) and np.allclose(pe, [0.0, 0.0, -1.0])
-    px, pe = _parallax_factors(par_tab, np.array([7]), 90.0, 0.0)
+    px, pe = parallax_factors(par_tab, np.array([7]), 90.0, 0.0)
     assert np.allclose(px, [1.0]) and np.allclose(pe, [0.0])
     print("self-test ok: ra/dec schemas and parallax factors")
 
@@ -72,93 +102,65 @@ if __name__ == "__main__":
         sys.exit(0)
 
     parser = argparse.ArgumentParser(
-        description=(
-            "Concatenate detection files, clean them, and write out a single "
-            "cleaned detection file per healpixel."
-        )
+        description="Write one cleaned detection catalog for a healpixel."
     )
-
     parser.add_argument(
         "--exposures-file",
         required=True,
-        help=(
-            "Exposure metadata table (FITS or HDF5). Needs 'expnum' plus either "
-            "'ra'/'dec' columns or a 'pole' = [ra, dec] column (pixmappy v2)."
-        ),
+        help="Exposure table (FITS or HDF5): expnum, ra/dec or pole, obsicrs.",
     )
-
     parser.add_argument(
         "--detection-path",
         required=True,
-        help=(
-            "Directory or glob prefix for detection FITS files. The script will "
-            "search for 'detections_*.fits' under this path/prefix."
-        ),
+        help="Directory of position_corrected_<EXPNUM>.fits files.",
     )
     parser.add_argument(
         "--output-path",
         required=True,
-        help="Directory to write cleaned detection FITS files (one per healpixel).",
+        help="Directory for cleaned_detections_hpNNNNN.fits.",
     )
     parser.add_argument(
-        "--nside",
-        type=int,
-        default=32,
-        help="HEALPix nside parameter for sky tiling (default: 32).",
+        "--nside", type=int, default=32, help="HEALPix nside (default: 32)."
     )
     parser.add_argument(
         "--subside",
         type=int,
         default=16,
-        help=(
-            "Subdivide each HEALPix pixel into subsquares of size (nside*subside) "
-            "(default: 16)."
-        ),
+        help="Border sub-pixels are at nside*subside (default: 16).",
     )
     parser.add_argument(
         "--snr-threshold",
         type=float,
         default=5.0,
-        help="Signal-to-noise ratio threshold for cleaning detections (default: 5.0).",
+        help="Minimum FLUX_PSF/FLUXERR_PSF (default: 5.0).",
     )
     parser.add_argument(
-        "--overwrite",
-        action="store_true",
-        help="Overwrite existing output files if they exist.",
+        "--overwrite", action="store_true", help="Overwrite an existing output file."
     )
-
+    parser.add_argument("--healpix", type=int, help="RING healpixel to process.")
     parser.add_argument(
-        "--healpix",
-        type=int,
-        help="HEALPix pixel number to process.",
+        "--index", type=int, help="Index into --healpix-npy (if --healpix is not given)."
     )
-    parser.add_argument(
-        "--index",
-        type=int,
-    )
-    parser.add_argument(
-        "--healpix-npy",
-    )
+    parser.add_argument("--healpix-npy", help=".npy array of healpixels.")
 
     args = parser.parse_args()
 
     os.makedirs(args.output_path, exist_ok=True)
 
     if args.healpix is None:
-        healpixels = np.load(args.healpix_npy,allow_pickle=True)
+        healpixels = np.load(args.healpix_npy, allow_pickle=True)
         healpix = healpixels[args.index]
     else:
         healpix = args.healpix
 
-    from astropy.table import Table
-
+    # Exposures pointed at this healpixel or a neighbour.
     exposure_table = Table.read(args.exposures_file)
-    expnum, expra, expdec = _radec_from_table(exposure_table)
-
+    expnum, expra, expdec = exposure_radec(exposure_table)
     exposures = get_exposures_near_healpix(
         healpix, expra, expdec, expnum, nside=args.nside
     )
 
+    # Their detection files (EXPNUM from the filename).
     detection_files = sorted(
         glob(os.path.join(args.detection_path, "position_corrected_*.fits"))
     )
@@ -180,11 +182,7 @@ if __name__ == "__main__":
         sys.exit(1)
 
     def row_filter(data):
-        # Same three cuts as clean_err/clean_snr/clean_healpix_detections, applied
-        # per-file so rows outside this healpixel never get held in memory
-        # alongside the rest of a dense pixel's overlapping exposures. MJD <= 0
-        # drops exposures positionCorrection wrote before it started skipping
-        # those missing from the exposure table (old files carry MJD = -1).
+        # Valid errors and epoch (old files have MJD = -1), S/N, inside healpixel + border.
         err_ok = (data["BEST_RA_ERR"] > 0.0) & (data["BEST_DEC_ERR"] > 0.0)
         err_ok &= data["MJD"] > 0.0
         snr_ok = (data["FLUX_PSF"] / data["FLUXERR_PSF"]) >= args.snr_threshold
@@ -201,14 +199,13 @@ if __name__ == "__main__":
         print("No detections remain after cleaning. Exiting.")
         sys.exit(0)
 
+    # Everything below is in the gnomonic frame about the healpixel center.
     ra0, dec0 = get_healpix_center(healpix, nside=args.nside)
 
     detections = rotate_covariances_to_healpix_frame(detections, ra0, dec0)
 
-    # PAR_XI/PAR_ETA came out of positionCorrection in the GPR tangent frame;
-    # recompute them about the healpixel center, the frame XI/ETA and the
-    # rotated covariance are in (and fake_detections' parallax factors use).
-    detections["PAR_XI"], detections["PAR_ETA"] = _parallax_factors(
+    # Replace positionCorrection's GPR-frame parallax factors.
+    detections["PAR_XI"], detections["PAR_ETA"] = parallax_factors(
         exposure_table, detections["EXPNUM"], ra0, dec0
     )
 
@@ -245,5 +242,5 @@ if __name__ == "__main__":
         print(f"Output file {outfilename} exists and --overwrite not set. Exiting.")
         sys.exit(1)
 
-    fitsio.write(outfilename, detections, header=hdr, clobber=True) 
+    fitsio.write(outfilename, detections, header=hdr, clobber=True)
     print(f"Wrote cleaned detections to {outfilename}")

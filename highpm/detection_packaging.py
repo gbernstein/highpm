@@ -1,3 +1,6 @@
+"""Helpers for scripts/detectionPacking.py: gather per-exposure detections into
+one healpixel catalog in the healpixel's own gnomonic (xi, eta) frame."""
+
 import os
 
 import fitsio
@@ -5,15 +8,30 @@ import healpy as hp
 import numpy as np
 import numpy.lib.recfunctions as rfn
 import yaml
+from astropy.table import Table
 
 from highpm.gnomonic_converter import gnomonicJacobian
 
 
 def parallax_factors(tab, expnum, ra0, dec0):
-    """(PAR_XI, PAR_ETA) per detection: minus the observatory's ICRS position
-    (AU) projected onto the (xi, eta) tangent basis at (ra0, dec0) -- the same
-    convention as highpm.position_correction.sky2bestSky, but about the
-    healpixel center (the fit's frame) instead of the GPR tangent point.
+    """Parallax factors about a tangent point.
+
+    Minus the observatory ICRS position projected onto the (xi, eta) basis at
+    (ra0, dec0); same convention as position_correction.sky2bestSky.
+
+    Parameters
+    ----------
+    tab : astropy.table.Table
+        Exposure table with 'expnum' and 'obsicrs' (AU, 3-vector).
+    expnum : array of int
+        Per-detection exposure number; every value must be in `tab`.
+    ra0, dec0 : float
+        Tangent point, deg.
+
+    Returns
+    -------
+    par_xi, par_eta : np.ndarray
+        Per-detection parallax factors, AU.
     """
     col = {c.lower(): c for c in tab.colnames}
     tab_expnum = np.array(tab[col["expnum"]], dtype="i8")
@@ -30,14 +48,22 @@ def parallax_factors(tab, expnum, ra0, dec0):
 
 
 def concatenate_detections(detection_files, row_filter=None):
-    """Concatenate per-exposure detection files into one array.
+    """Read and stack per-exposure detection files.
 
-    row_filter(data) -> boolean mask, applied to each file's raw rows before
-    concatenation. Passing the err/SNR/healpix cuts in here (rather than
-    applying them after everything is already concatenated) keeps peak memory
-    to the surviving rows instead of every detection from every overlapping
-    exposure -- the difference matters for dense pixels with many overlapping
-    exposures, where most rows get cut anyway.
+    Adds EXPNUM (from the filename) and GPR_RA0/GPR_DEC0 (the GPR tangent
+    point, from the header) to every row.
+
+    Parameters
+    ----------
+    detection_files : list of str
+        position_corrected_<EXPNUM>.fits files.
+    row_filter : callable, optional
+        data -> bool mask, applied per file so cut rows are never held in memory.
+
+    Returns
+    -------
+    detections : np.ndarray
+        Structured array; empty if nothing survives.
     """
     all_detections = []
     for file in detection_files:
@@ -48,9 +74,6 @@ def concatenate_detections(detection_files, row_filter=None):
             if len(data) == 0:
                 continue
         expnum = int(os.path.basename(file).split(".")[0][-8:])
-        # GPR_RA0/GPR_DEC0: the GPR fit's own tangent point (from position_correction's
-        # gprHeader), needed downstream to rotate BEST_RA_ERR/BEST_DEC_ERR/BEST_RA_DEC_CORR
-        # out of the GPR's local xi/eta frame and into the healpixel's.
         data = rfn.append_fields(
             base=data,
             names=["EXPNUM", "GPR_RA0", "GPR_DEC0"],
@@ -68,43 +91,36 @@ def concatenate_detections(detection_files, row_filter=None):
     if not all_detections:
         return np.array([])
 
-    detections = np.concatenate(all_detections)
-
-    return detections
+    # Assumes every file has the same columns (see detectionPacking.py Notes).
+    return np.concatenate(all_detections)
 
 
 def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
-    """Combine the ERRWIN ellipse and GPR covariances into a single total
-    covariance, rotated into the healpixel's own (xi, eta) frame -- the frame
-    the fit actually runs in (see scripts/detectionPacking.py's XI/ETA,
-    computed about the same ra0/dec0 via the same gnomonic projection).
-    Overwrites BEST_RA_ERR/BEST_DEC_ERR/BEST_RA_DEC_CORR in place with the
-    combined result; downstream code (pmfit.err2cov) just reads them back.
+    """Total per-detection covariance in the healpixel's (xi, eta) frame.
 
-    - ERRAWIN_WORLD/ERRBWIN_WORLD/ERRTHETAWIN_J2000 describe the SExtractor
-      ellipse in the local East/North frame at each detection's own sky
-      position. Rotated into (xi, eta) via J_healpix (East = cos(dec)*dRA,
-      North = dDec).
-    - BEST_RA_ERR/BEST_DEC_ERR/BEST_RA_DEC_CORR describe the GPR covariance in
-      the GPR fit's own (xi, eta) frame, tangent about (GPR_RA0, GPR_DEC0)
-      (see highpm.position_correction.loadGPR). Rotated via
-      M = J_healpix @ inv(J_gpr), the Jacobian mapping GPR-frame (xi, eta)
-      into healpixel-frame (xi, eta).
+    Sums the GPR covariance (BEST_*_ERR/CORR, in the GPR frame tangent at
+    GPR_RA0/GPR_DEC0) and the SExtractor ERR*WIN ellipse (local East/North),
+    both rotated with exact gnomonic Jacobians. Overwrites BEST_RA_ERR,
+    BEST_DEC_ERR (arcsec) and BEST_RA_DEC_CORR; drops GPR_RA0, GPR_DEC0 and
+    the ERR*WIN columns; removes rows whose result is not finite and positive.
 
-    Both rotations use the exact gnomonic Jacobian (gnomonicJacobian), not a
-    small-angle approximation, since detections can be several degrees from
-    the healpixel center. The off-diagonal is stored as a correlation
-    coefficient rather than a raw covariance, both on input and output --
-    less ambiguous to read next to the two per-axis errors than a number in
-    arcsec**2 -- so it's converted to/from a covariance around the actual
-    matrix congruence transform, which needs the raw covariance.
+    Parameters
+    ----------
+    detections : np.ndarray
+        Output of concatenate_detections.
+    ra0, dec0 : float
+        Healpixel center, deg.
+
+    Returns
+    -------
+    detections : np.ndarray
     """
     ra = detections["BEST_RA"]
     dec = detections["BEST_DEC"]
 
     dxi_dra, dxi_ddec, deta_dra, deta_ddec = gnomonicJacobian(ra, dec, ra0, dec0)
 
-    # ERRWIN ellipse: local East/North -> healpixel (xi, eta).
+    # ERR*WIN ellipse (a, b, PA) -> East/North covariance, arcsec**2.
     degree = 3600.0  # in arcsec
     a = detections["ERRAWIN_WORLD"] * degree
     b = detections["ERRBWIN_WORLD"] * degree
@@ -114,6 +130,7 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     eyy = (a * a + b * b - ee * np.cos(pa)) / 2.0
     exy = ee * np.sin(pa) / 2.0
 
+    # East/North -> healpixel (xi, eta); East = cos(dec) dRA.
     cosdec = np.cos(np.radians(dec))
     j00, j01 = dxi_dra / cosdec, dxi_ddec
     j10, j11 = deta_dra / cosdec, deta_ddec
@@ -122,7 +139,7 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     err_yy = j10 * j10 * exx + 2 * j10 * j11 * exy + j11 * j11 * eyy
     err_xy = j00 * j10 * exx + (j00 * j11 + j01 * j10) * exy + j01 * j11 * eyy
 
-    # GPR covariance: (xi, eta) tangent at (GPR_RA0, GPR_DEC0) -> healpixel (xi, eta).
+    # GPR (xi, eta) -> healpixel (xi, eta): M = J_healpix @ inv(J_gpr).
     gxi_dra, gxi_ddec, geta_dra, geta_ddec = gnomonicJacobian(
         ra, dec, detections["GPR_RA0"], detections["GPR_DEC0"]
     )
@@ -135,6 +152,7 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     m10 = deta_dra * inv00 + deta_ddec * inv10
     m11 = deta_dra * inv01 + deta_ddec * inv11
 
+    # Stored as (err, err, corr); rotate the raw covariance.
     cxx = detections["BEST_RA_ERR"] ** 2
     cyy = detections["BEST_DEC_ERR"] ** 2
     cxy = detections["BEST_RA_DEC_CORR"] * detections["BEST_RA_ERR"] * detections["BEST_DEC_ERR"]
@@ -156,11 +174,8 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
         ["GPR_RA0", "GPR_DEC0", "ERRAWIN_WORLD", "ERRBWIN_WORLD", "ERRTHETAWIN_J2000"],
     )
 
-    # ponytail: the same err_ok check scripts/detectionPacking.py runs before
-    # this function -- reapplied after, since a near-singular GPR Jacobian
-    # (det_gpr ~ 0) or a NaN GPR_RA0/GPR_DEC0 (failed GPR fit) can turn a
-    # valid row's rotated BEST_RA_ERR/BEST_DEC_ERR/BEST_RA_DEC_CORR into
-    # 0/nan/inf, which the pre-rotation check never sees.
+    # Re-check errors: a singular GPR Jacobian or NaN GPR_RA0 (failed GPR fit)
+    # can turn a valid input row into 0/nan/inf here.
     row_ok = (
         np.isfinite(detections["BEST_RA_ERR"])
         & np.isfinite(detections["BEST_DEC_ERR"])
@@ -171,18 +186,25 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     return detections[row_ok]
 
 
-def clean_snr_detections(detections, snr_threshold=5.0):
-
-    good_detections = (
-        detections["FLUX_PSF"] / detections["FLUXERR_PSF"]
-    ) >= snr_threshold
-
-    return detections[good_detections]
-
-
 def healpix_membership_mask(ra, dec, ipix, nside=32, subside=16):
-    """Boolean mask: which (ra, dec) fall within 'overlap' degrees of the edge
-    of healpixel ipix (i.e. survive clean_healpix_detections' cut)."""
+    """Mask of points in healpixel `ipix` or its border.
+
+    The border is one ring of nside*subside sub-pixels (~6.9' at the
+    defaults), so neighbouring healpixels overlap.
+
+    Parameters
+    ----------
+    ra, dec : array of float
+        Deg.
+    ipix : int
+        RING-ordered healpixel at `nside`.
+    nside, subside : int
+        Healpixel resolution and sub-pixel subdivision factor.
+
+    Returns
+    -------
+    mask : np.ndarray of bool
+    """
     fine = nside * subside
     # Children of ipix are contiguous in NESTED ordering: parent*ratio^2 + offset.
     ratio2 = subside * subside
@@ -198,18 +220,13 @@ def healpix_membership_mask(ra, dec, ipix, nside=32, subside=16):
 
 
 def load_exclusion_regions(filename):
-    """Loads a catalog of known problematic extended/bright sources whose
-    detections should be masked out of the pipeline (see
-    `exclusion_region_mask`).
+    """Read exclusion ellipses from YAML (see config/exclusion_regions.yaml).
 
     Parameters
     ----------
     filename : str
-        Path to a YAML file containing a list of regions, each a mapping
-        with keys 'ra', 'dec' (ellipse center, J2000 degrees),
-        'major_arcmin', 'minor_arcmin' (full-axis ellipse diameters), and
-        'pa_deg' (position angle of the major axis, degrees East of North).
-        See config/exclusion_regions.yaml.
+        List of regions with 'ra', 'dec' (deg), 'major_arcmin', 'minor_arcmin'
+        (full axes) and 'pa_deg' (major axis, East of North).
 
     Returns
     -------
@@ -221,29 +238,20 @@ def load_exclusion_regions(filename):
 
 
 def exclusion_region_mask(ra, dec, regions):
-    """Boolean mask, True for detections outside every exclusion ellipse.
+    """Mask, True outside every exclusion ellipse.
 
-    Each region defines an on-sky ellipse (center RA/Dec, major/minor axis,
-    position angle East of North) around a known extended/bright source
-    (e.g. NGC 300) whose detections are unreliable for proper-motion work.
-    Applied directly in RA/Dec -- on the raw per-exposure detections, before
-    any per-healpixel gnomonic (xi, eta) projection -- so a single region
-    catalog masks the source correctly in every healpixel it overlaps,
-    rather than needing to be re-expressed in each healpixel's own tangent
-    frame. A flat-sky offset from each region's own center is used for the
-    point-in-ellipse test, which is exact enough at the few-tens-of-arcmin
-    scale these regions are defined at.
+    Flat-sky test about each region's center; fine at tens-of-arcmin scales.
 
     Parameters
     ----------
-    ra, dec : array-like
-        Detection sky coordinates (e.g. BEST_RA/BEST_DEC), in degrees.
+    ra, dec : array of float
+        Deg.
     regions : list of dict
-        As returned by `load_exclusion_regions`.
+        From load_exclusion_regions.
 
     Returns
     -------
-    keepmask : np.ndarray of bool, shape (len(ra),)
+    keep : np.ndarray of bool
     """
     ra = np.asarray(ra, dtype=float)
     dec = np.asarray(dec, dtype=float)
@@ -267,45 +275,29 @@ def exclusion_region_mask(ra, dec, regions):
     return keep
 
 
-def clean_healpix_detections(detections, ipix, nside=32, subside=16):
-    """
-    This function removes detections that are more than 'overlap' degrees away
-    from the edge of the healpixel.
-    """
-    mask = healpix_membership_mask(
-        detections["BEST_RA"], detections["BEST_DEC"], ipix, nside=nside, subside=subside
-    )
-    return detections[mask]
-
-
 def get_healpix_center(ipix, nside=32):
+    """(ra, dec) of a RING healpixel's center, deg."""
     theta, phi = hp.pix2ang(nside, ipix)
     ra_center = np.degrees(phi)
     dec_center = 90.0 - np.degrees(theta)
     return ra_center, dec_center
 
 
-def load_exposure_radec(path):
-    """(expnum, ra_deg, dec_deg) from a pixmappy exposure metadata table.
-
-    Same convention as scripts/detectionPacking.py's `_radec_from_table`: old
-    y6a1 FITS tables store 'ra'/'dec' columns directly, while pixmappy v2's
-    delveExposures.hdf5 stores the pointing as a 'pole' = [ra, dec] (deg)
-    column. astropy.table.Table.read handles both file formats.
+def exposure_radec(tab):
+    """Exposure numbers and pointings from a pixmappy exposure table.
 
     Parameters
     ----------
-    path : str
-        Path to the exposure table (FITS or HDF5).
+    tab : astropy.table.Table
+        Needs 'expnum' and either 'ra'/'dec' (old y6a1 FITS) or
+        'pole' = [ra, dec] (pixmappy v2 HDF5). Case-insensitive.
 
     Returns
     -------
     expnum : np.ndarray of int64
-    ra, dec : np.ndarray of float64, in degrees
+    ra, dec : np.ndarray of float64
+        Deg.
     """
-    from astropy.table import Table
-
-    tab = Table.read(path)
     col = {c.lower(): c for c in tab.colnames}
     expnum = np.array(tab[col["expnum"]], dtype="i8")
     if "ra" in col and "dec" in col:
@@ -317,8 +309,28 @@ def load_exposure_radec(path):
     return expnum, ra, dec
 
 
-def get_exposures_near_healpix(ipix, ra, dec, expnums, nside=32):
+def load_exposure_radec(path):
+    """exposure_radec on a table read from `path` (FITS or HDF5)."""
+    return exposure_radec(Table.read(path))
 
+
+def get_exposures_near_healpix(ipix, ra, dec, expnums, nside=32):
+    """Exposures pointed inside healpixel `ipix` or one of its 8 neighbours.
+
+    Parameters
+    ----------
+    ipix : int
+        RING healpixel.
+    ra, dec : array of float
+        Exposure pointings, deg.
+    expnums : array of int
+    nside : int
+
+    Returns
+    -------
+    expnums : np.ndarray
+        Unique matching exposure numbers.
+    """
     theta = np.radians(90.0 - dec)
     phi = np.radians(ra)
 
@@ -335,11 +347,8 @@ def get_exposures_near_healpix(ipix, ra, dec, expnums, nside=32):
 
 
 def _demo_rotate_covariances_to_healpix_frame():
-    """Self-check for rotate_covariances_to_healpix_frame: identity when the
-    GPR tangent point matches the healpixel center, a nontrivial change under
-    a 3-degree offset (cross-checked below), and correct summing-in of the
-    ERRWIN ellipse at the tangent point (where its East/North frame coincides
-    with (xi, eta), so it should add straight onto the diagonal)."""
+    """Self-check: identity at the GPR tangent point, ERRWIN adds onto the
+    diagonal there, and a 3-deg offset matches M @ C @ M.T."""
     dtype = [
         ("BEST_RA", "f8"), ("BEST_DEC", "f8"),
         ("BEST_RA_ERR", "f8"), ("BEST_DEC_ERR", "f8"), ("BEST_RA_DEC_CORR", "f8"),
@@ -365,9 +374,7 @@ def _demo_rotate_covariances_to_healpix_frame():
     total_yy = 0.1**2 + 0.15**2
     assert np.isclose(with_ellipse["BEST_RA_ERR"][0] ** 2, total_xx)
     assert np.isclose(with_ellipse["BEST_DEC_ERR"][0] ** 2, total_yy)
-    # The ellipse is circular (a == b), so it has no off-diagonal of its own --
-    # only the GPR covariance contributes, but the correlation coefficient
-    # still shifts since it's now relative to the larger combined variances.
+    # PA = 0 ellipse has no off-diagonal; only the GPR term contributes.
     assert np.isclose(
         with_ellipse["BEST_RA_DEC_CORR"][0], gpr_cov_before / np.sqrt(total_xx * total_yy)
     )
@@ -376,9 +383,7 @@ def _demo_rotate_covariances_to_healpix_frame():
     offset = rotate_covariances_to_healpix_frame(det.copy(), ra0_hp, dec0_hp)
     assert not np.isclose(offset["BEST_RA_ERR"][0], 0.2)
 
-    # Cross-check against the same M = J_healpix @ inv(J_gpr) congruence
-    # transform computed independently here, rather than by re-deriving it
-    # from rotate_covariances_to_healpix_frame's own internals.
+    # Independent M = J_healpix @ inv(J_gpr) cross-check.
     ra, dec = det["BEST_RA"], det["BEST_DEC"]
     j_hp = np.array(gnomonicJacobian(ra, dec, ra0_hp, dec0_hp)).reshape(2, 2)
     j_gpr = np.array(
@@ -397,10 +402,7 @@ def _demo_rotate_covariances_to_healpix_frame():
 
 
 def _demo_exclusion_region_mask():
-    """Self-check for exclusion_region_mask: a detection at the region's own
-    center is masked, one just past its minor-axis edge is kept, and the
-    mask is independent of which healpixel's detections it's applied to
-    (same RA/Dec, no tangent-point argument at all)."""
+    """Self-check: region center masked, points outside kept."""
     region = {
         "ra": 13.722694016,
         "dec": -37.684213445,
