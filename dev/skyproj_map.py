@@ -12,36 +12,117 @@ import argparse
 import matplotlib.pyplot as plt
 import fitsio
 import h5py
+from thesis_style import THESIS_RC  # noqa: E402  Computer Modern, as in the other chapters
+plt.rcParams.update(THESIS_RC)
 import numpy as np
 import skyproj
+from matplotlib.cm import ScalarMappable
+from matplotlib.colors import LogNorm, Normalize
 
 EXTENT = (-180, 180, -75, 40)  # reproduces RTN-011 Fig. 7's frame
 
 
-def plot_skymap(ra=None, dec=None, values=None, pixels=None, nside=32, label="", out="skymap.png",
-                extent=EXTENT, norm="linear", vmin=None, vmax=None, cmap="viridis", title=None,
-                cbar_ticks=None, cbar_ticklabels=None, dpi=300, xsize=1000):
-    """Draw raw (ra, dec[, values]) points binned at nside (counts, or mean of
-    values per pixel), or sparse (pixels, values) healpix RING pixels, and save to out.
-    xsize is the raster width skyproj resamples the map onto; raise it for high nside."""
-    fig, ax = plt.subplots(figsize=(10, 6))
+def ellipse_outline(region, n=181):
+    """(ra, dec) of an exclusion region's boundary (config/exclusion_regions.yaml
+    convention: full-axis diameters, PA East of North), via the inverse gnomonic
+    projection about its center. RA is left unwrapped around the center."""
+    t = np.linspace(0, 2 * np.pi, n)
+    pa = np.radians(region["pa_deg"])
+    u = np.radians(region["major_arcmin"] / 120.0) * np.cos(t)
+    v = np.radians(region["minor_arcmin"] / 120.0) * np.sin(t)
+    xi, eta = u * np.sin(pa) + v * np.cos(pa), u * np.cos(pa) - v * np.sin(pa)
+    a0, d0 = np.radians(region["ra"]), np.radians(region["dec"])
+    den = np.cos(d0) - eta * np.sin(d0)
+    ra = a0 + np.arctan2(xi, den)
+    dec = np.arctan2(np.sin(d0) + eta * np.cos(d0), np.hypot(xi, den))
+    return np.degrees(ra), np.degrees(dec)
+
+
+def draw_regions(sp, regions, extent):
+    """Outline exclusion ellipses at true size inside extent, each with a ring
+    marker and its name so arcminute-scale ellipses stay findable on wide maps."""
+    lon0, lon1, lat0, lat1 = extent
+    for r in regions:
+        lon = (r["ra"] - 180) % 360 - 180 if lon0 < 0 else r["ra"]
+        if not (lon0 <= lon <= lon1 and lat0 <= r["dec"] <= lat1):
+            continue
+        ra, dec = ellipse_outline(r)
+        sp.ax.plot(ra, dec, color="k", lw=0.8)
+        sp.ax.plot([r["ra"]], [r["dec"]], marker="o", ms=9, mfc="none", mec="k", mew=0.7)
+        sp.ax.annotate(r["name"], (r["ra"], r["dec"]), xytext=(6, 4), textcoords="offset points",
+                       fontsize=0.7 * plt.rcParams["xtick.labelsize"])
+
+
+def draw_skymap(ax, ra=None, dec=None, values=None, pixels=None, nside=32, label="", extent=EXTENT,
+                norm="linear", vmin=None, vmax=None, cmap="viridis", title=None, cbar_ticks=None,
+                cbar_ticklabels=None, xsize=1000, regions=None, fontsize=11, labelsize=14, cbar=True):
+    """Draw one map on ax: raw (ra, dec[, values]) points binned at nside (counts, or mean
+    of values per pixel), or sparse (pixels, values) healpix RING pixels.
+    xsize is the raster width skyproj resamples the map onto; raise it for high nside.
+    regions (load_exclusion_regions output) are outlined by draw_regions."""
     sp = skyproj.McBrydeSkyproj(ax=ax, extent=list(extent))
     kw = dict(nside=nside, xsize=xsize, zoom=False, norm=norm, vmin=vmin, vmax=vmax, cmap=cmap)
     if pixels is not None:
         sp.draw_hpxpix(pixels=np.asarray(pixels), values=np.asarray(values, dtype="f8"), **kw)
     else:
         sp.draw_hpxbin(np.asarray(ra), np.asarray(dec), C=values, **kw)
+    if regions:
+        draw_regions(sp, regions, extent)
     # skyproj default pad=0 butts the colorbar against the projection edge
-    cbar = sp.draw_colorbar(label=label, ticks=cbar_ticks, pad=0.04, shrink=0.6)
-    if cbar_ticklabels is not None:
-        cbar.set_ticklabels(cbar_ticklabels)
-    sp.ax.set_xlabel("Right Ascension", fontsize=14)
-    sp.ax.set_ylabel("Declination", fontsize=14)
+    if cbar:
+        cb = sp.draw_colorbar(label=label, ticks=cbar_ticks, pad=0.04, shrink=0.6, fontsize=fontsize)
+        if cbar_ticklabels is not None:
+            cb.set_ticklabels(cbar_ticklabels)
+    sp.ax.set_xlabel("Right Ascension", fontsize=labelsize)
+    sp.ax.set_ylabel("Declination", fontsize=labelsize)
     if title:
-        sp.ax.set_title(title, pad=25)  # clear the top RA tick labels
-    fig.savefig(out, dpi=dpi, bbox_inches="tight")
+        sp.ax.set_title(title, pad=25, fontsize=labelsize)  # clear the top RA tick labels
+    return sp
+
+
+def _save(fig, out, dpi):
+    # skyproj's outer RA tick labels sit outside the tight bbox; pad so they are not cut
+    fig.savefig(out, dpi=dpi, bbox_inches="tight", pad_inches=0.3)
     plt.close(fig)
     print(f"Saved {out}")
+
+
+def plot_skymap(out="skymap.png", dpi=300, **kw):
+    """One map (draw_skymap keywords) saved to out."""
+    fig, ax = plt.subplots(figsize=(10, 6))
+    draw_skymap(ax, **kw)
+    _save(fig, out, dpi)
+
+
+def plot_skymap_pair(panels, out, dpi=300, title=None, figsize=(16, 6), fontsize=11, wspace=None,
+                     shared_cbar=False, **shared):
+    """Two maps side by side in one figure: panels is a pair of draw_skymap keyword dicts,
+    shared holds keywords common to both (nside, extent, xsize, ...). fontsize sets the RA/Dec
+    and colorbar tick labels and colorbar label (axis labels and titles get +2); pick it from the
+    print scale, e.g. ~14 for a figure about 11 in wide printed at 6.5 in. wspace narrows the gap.
+    shared_cbar draws one colorbar right of both maps from the first panel's norm, cmap, vmin,
+    vmax, label and ticks; the panels must then share that colour scale."""
+    with plt.rc_context({"xtick.labelsize": fontsize, "ytick.labelsize": fontsize}):
+        fig, axes = plt.subplots(1, 2, figsize=figsize, gridspec_kw=dict(wspace=wspace))
+        for ax, p in zip(axes, panels):
+            draw_skymap(ax, **{"fontsize": fontsize, "labelsize": fontsize + 2, **shared, **p, "cbar": not shared_cbar})
+        if shared_cbar:
+            p = {**shared, **panels[0]}
+            norm = (LogNorm if p.get("norm") == "log" else Normalize)(p["vmin"], p["vmax"])
+            # skyproj axes ignore fig.colorbar(ax=...) space stealing; place the bar by hand
+            fig.subplots_adjust(right=0.9)
+            fig.canvas.draw()
+            box = axes[1].get_position()
+            cax = fig.add_axes([0.915, box.y0 + 0.2 * box.height, 0.012, 0.6 * box.height])
+            cb = fig.colorbar(ScalarMappable(norm=norm, cmap=p.get("cmap", "viridis")), cax=cax,
+                              ticks=p.get("cbar_ticks"))
+            if p.get("cbar_ticklabels") is not None:
+                cb.set_ticklabels(p["cbar_ticklabels"])
+            cb.ax.tick_params(labelsize=fontsize)
+            cb.set_label(p.get("label", ""), fontsize=fontsize)
+        if title:
+            fig.suptitle(title, fontsize=fontsize + 2)
+        _save(fig, out, dpi)
 
 
 def _read_table(path):

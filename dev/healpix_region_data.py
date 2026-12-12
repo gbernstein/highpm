@@ -20,7 +20,7 @@ MOVER_EXTS = ("modest1_movers", "modest2_movers", "modest3_movers", "fast_movers
 
 
 def disc_pixels(nside, ra0, dec0, radius_deg):
-    """Healpixel indices (nested) within radius_deg of (ra0, dec0), both in degrees."""
+    """Healpixel indices (ring) within radius_deg of (ra0, dec0), both in degrees."""
     vec = hp.ang2vec(ra0, dec0, lonlat=True)
     pix = hp.query_disc(nside, vec, np.radians(radius_deg), inclusive=True)
     return set(int(p) for p in pix)
@@ -79,14 +79,14 @@ def load_movers(pmcatalog_dir, nside, pixels, pattern="*.fits", exts=MOVER_EXTS)
     return movers
 
 
-def load_coadd(coadd_dir, pixels, pattern="*.fits"):
+def load_coadd(coadd_dir, pixels, pattern="*.fits", columns=None):
     found = list(_files_in_pixels(coadd_dir, pixels, pattern))
     print(f"[load_coadd] {len(pixels)} pixels requested, {len(found)} files found in {coadd_dir} "
           f"(pattern={pattern!r})")
     if len(found) < len(pixels):
         print(f"[load_coadd] WARNING: {len(pixels) - len(found)} requested pixels have no file "
               f"(wrong --nside, or the region isn't fully covered by this catalog)")
-    parts = [fitsio.read(f) for f, _ in found]
+    parts = [fitsio.read(f, columns=columns) for f, _ in found]
     if not parts:
         raise RuntimeError(f"No coadd files found for this region in {coadd_dir}")
     coadd = np.concatenate(parts)

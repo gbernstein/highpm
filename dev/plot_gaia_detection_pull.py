@@ -86,7 +86,7 @@ def per_healpix(path):
     n_clean = keep.sum()
     keep &= hp.ang2pix(32, cat["BEST_RA"], cat["BEST_DEC"], lonlat=True) == hpix
     n_inpix = keep.sum()
-    keep &= (cat["DXI_DCOLOR"] == 0) & (cat["DETA_DCOLOR"] == 0)
+    keep &= cat["COLOR_SOURCE"] != -1
     cat, extra = cat[keep], extra[keep]
 
     g = gaia_near(hpix)

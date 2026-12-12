@@ -56,7 +56,6 @@ def coadd_stars(band, cc):
     on = np.zeros(len(c), bool)
     for row in cc:
         v = np.c_[row["ra"][:4], row["dec"][:4]]
-        v = v.mean(0) + cal.SHRINK * (v - v.mean(0))
         on |= Path(v).contains_points(np.c_[ra, dec])
     cosd = np.cos(np.radians(np.median(dec[on])))
     nn = cKDTree(np.c_[ra[on] * cosd, dec[on]]).query(np.c_[ra[on] * cosd, dec[on]], k=2)[0][:, 1]

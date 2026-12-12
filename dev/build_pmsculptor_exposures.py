@@ -32,11 +32,12 @@ def _skimmed_expnums(skims_path: str) -> set:
 def _intersect_exposures(skims_path: str, gpr_path: str) -> np.ndarray:
     skim_files = glob(os.path.join(skims_path, "D*.fits"))
     skim_expnums = _skimmed_expnums(skims_path)
-    gpr_files = glob(os.path.join(gpr_path, "gpr*_*.fits"))  # gpr_* and GPR2's gprx_*
+    # gpr_* and GPR2's gprx_*; GPR3 on is .hdf5
+    gpr_files = [f for ext in ("hdf5", "fits") for f in glob(os.path.join(gpr_path, f"gpr*_*.{ext}"))]
     gpr_expnums = {
         int(m.group(1))
         for f in gpr_files
-        if (m := re.search(r"(\d{7})(?=_[griz]\.fits$)", os.path.basename(f)))
+        if (m := re.search(r"(\d{7})(?=_[griz]\.(?:fits|hdf5)$)", os.path.basename(f)))
     }
     if not skim_expnums:
         raise SystemExit(
@@ -45,7 +46,7 @@ def _intersect_exposures(skims_path: str, gpr_path: str) -> np.ndarray:
         )
     if not gpr_expnums:
         raise SystemExit(
-            f"No GPR exposures found. Checked pattern 'gpr_*_<band>.fits' under {gpr_path!r} "
+            f"No GPR exposures found. Checked pattern 'gpr_*_<band>.{hdf5,fits}' under {gpr_path!r} "
             f"({len(gpr_files)} files matched glob, 0 parsed an expnum)."
         )
     return np.array(sorted(skim_expnums & gpr_expnums), dtype=int)

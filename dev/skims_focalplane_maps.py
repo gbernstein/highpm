@@ -1,7 +1,9 @@
 """Sky maps of skim-visit coverage (/data8/shared/decampm/[GRIZ]) with each visit
 drawn as the DECam focal plane, at nside 512: number of visits overlapping each
-pixel, and the standard deviation of their dates (yr). Only pixels with at least
-MIN_VISITS visits are plotted.
+pixel, and the standard deviation of their dates (yr), which is 0 for pixels with
+a single visit. Also maps 1/(sqrt(N) * std) (1/yr), a proxy for the proper-motion
+uncertainty in units of the per-visit position error; where std is 0 it is
+undefined and those pixels get a sentinel that draws at the red (worst) end.
 
 The focal-plane stamp is the median gnomonic offset of each CCD's corners from
 the pointing over 200 full exposures in data/y6a1.ccdcorners.fits.gz; it is
@@ -13,9 +15,14 @@ capped at MAX_PER_MONTH exposures. clean_cat ranks by median detection error;
 t_eff stands in for that here. Clusters are found on the sphere rather than in
 each healpixel's tangent plane.
 
+Pixels whose centers fall inside an exclusion ellipse of
+config/exclusion_regions.yaml (large galaxies, the LMC/SMC, GC cores) are left
+blank in every map; the saved .npy arrays are unmasked.
+
 Writes, in dev/ (suffix _thinned with --thin):
   skims_focalplane_skymap.png, skims_focalplane_counts_nside512.npy
   skims_focalplane_datestd_skymap.png, skims_focalplane_datestd_nside512.npy
+  skims_focalplane_pmproxy_skymap.png
   decam_focalplane_stamp.npy  (CCD corners, (61, 2, 4) deg)
 """
 
@@ -37,15 +44,23 @@ from scipy.spatial import cKDTree
 DEV = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, DEV)
 sys.path.insert(0, os.path.join(DEV, ".."))
-from highpm.detection_packaging import exposure_radec, read_exposure_table  # noqa: E402
-from skyproj_map import plot_skymap  # noqa: E402
+from highpm.detection_packaging import (  # noqa: E402
+    exclusion_region_mask,
+    exposure_radec,
+    load_exclusion_regions,
+    read_exposure_table,
+)
+from skyproj_map import plot_skymap, plot_skymap_pair  # noqa: E402
 
 EXPOSURES = "/home2/vwetzell/gitrepos/pixmappy/pixmappy/data/delveExposures.hdf5"
 CCDCORNERS = os.path.join(DEV, "..", "data", "y6a1.ccdcorners.fits.gz")
+EXCLUSION_REGIONS = os.path.join(DEV, "..", "config", "exclusion_regions.yaml")
 SKIMS = "/data8/shared/decampm/"
+EXTENT = (-180, 180, -90, 40)  # RTN-011 frame extended to the south pole
 NSIDE, STEP = 512, 0.03  # stamp sample spacing (deg), ~1/4 of an nside-512 pixel
 MAX_PER_MONTH, LINK_ARCMIN = 5, 10.0
-MIN_VISITS = 5
+PM_RANGE = (0.02, 2.0)  # 1/yr log colour range for the PM-uncertainty proxy; ~98% of pixels fall inside
+PM_UNDEFINED = 1e3 * PM_RANGE[1]  # sentinel for std == 0, clipped to the top colour
 STD_VMAX = 4.0  # shared colour scale (yr) for thinned and unthinned date-spread maps
 MJD_2013 = 56293.0
 
@@ -57,6 +72,17 @@ def basis(ra, dec):
     e = np.stack([-np.sin(a), np.cos(a), np.zeros_like(a)], -1)
     n = np.stack([-np.sin(d) * np.cos(a), -np.sin(d) * np.sin(a), np.cos(d)], -1)
     return c, e, n
+
+
+def excluded_pixels(nside, regions_file=EXCLUSION_REGIONS):
+    """Boolean healpix RING map, True where the pixel center is inside an exclusion ellipse."""
+    out = np.zeros(hp.nside2npix(nside), dtype=bool)
+    for r in load_exclusion_regions(regions_file):
+        reach = np.radians(r["major_arcmin"] / 120.0) + hp.max_pixrad(nside)
+        cand = hp.query_disc(nside, hp.ang2vec(r["ra"], r["dec"], lonlat=True), reach)
+        ra, dec = hp.pix2ang(nside, cand, lonlat=True)
+        out[cand[~exclusion_region_mask(ra, dec, [r])]] = True
+    return out
 
 
 def thin(idx, expo, ra, dec):
@@ -123,10 +149,46 @@ def accumulate(k, ra, dec, t_yr, pts):
     return counts, s1, s2
 
 
+def replot_pairs():
+    """All-visit (left) vs thinned (right) maps side by side on shared colour scales, from the
+    saved .npy arrays of both runs: skims_focalplane_{,datestd_,pmproxy_}pair.png."""
+    masked = excluded_pixels(NSIDE)
+    maps = []
+    for tag in ("", "_thinned"):
+        counts = np.load(os.path.join(DEV, f"skims_focalplane{tag}_counts_nside512.npy"))
+        pix, std = np.load(os.path.join(DEV, f"skims_focalplane{tag}_datestd_nside512.npy")).T
+        pix = pix.astype(int)
+        keep = ~masked[pix]
+        pix, std = pix[keep], std[keep]
+        proxy = np.full(pix.size, PM_UNDEFINED)
+        m = std > 0
+        proxy[m] = 1 / (np.sqrt(counts[pix[m]]) * std[m])
+        maps.append((pix, counts[pix], std, proxy))
+    vmax = max(c.max() for _, c, _, _ in maps)
+    # all-sky maps are ~2.3:1; ~11 in wide printed at \linewidth, so 14 pt labels print at ~8.5 pt
+    shared = dict(extent=EXTENT, nside=NSIDE, xsize=4000, figsize=(11.5, 3.2), fontsize=14, wspace=0.18,
+                  shared_cbar=True)
+    whos = ("All visits", "Thinned visits")
+    plot_skymap_pair([dict(pixels=p, values=c, norm="log", vmin=1, vmax=vmax, label="visits per pixel", title=w)
+                      for (p, c, _, _), w in zip(maps, whos)],
+                     os.path.join(DEV, "skims_focalplane_pair.png"), dpi=600, **shared)
+    plot_skymap_pair([dict(pixels=p, values=sd, vmin=0, vmax=STD_VMAX, label="std. dev. of dates (yr)", title=w)
+                      for (p, _, sd, _), w in zip(maps, whos)],
+                     os.path.join(DEV, "skims_focalplane_datestd_pair.png"), dpi=600, **shared)
+    plot_skymap_pair([dict(pixels=p, values=pr, norm="log", vmin=PM_RANGE[0], vmax=PM_RANGE[1], cmap="Spectral_r",
+                           label=r"$1/(\sqrt{N}\,\sigma_t)$ (yr$^{-1}$)", title=w)
+                      for (p, _, _, pr), w in zip(maps, whos)],
+                     os.path.join(DEV, "skims_focalplane_pmproxy_pair.png"), dpi=600, **shared)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--thin", action="store_true", help="apply clean_cat's per-month exposure thinning")
+    parser.add_argument("--replot-pairs", action="store_true",
+                        help="only redraw the all-vs-thinned pair figures from the saved .npy arrays of both runs")
     args = parser.parse_args()
+    if args.replot_pairs:
+        return replot_pairs()
     tag = "_thinned" if args.thin else ""
 
     expo = read_exposure_table(EXPOSURES)
@@ -147,22 +209,29 @@ def main():
     counts, s1, s2 = accumulate(k, ra, dec, t_yr, pts)
     np.save(os.path.join(DEV, f"skims_focalplane{tag}_counts_nside512.npy"), counts)
 
-    pix = np.flatnonzero(counts >= 2)  # std undefined for a single visit
+    masked = excluded_pixels(NSIDE)
+    print(f"exclusion regions mask {np.count_nonzero(masked & (counts > 0))} covered pixels")
+    pix = np.flatnonzero(counts)
     mean = s1[pix] / counts[pix]
-    std = np.sqrt(np.maximum(s2[pix] / counts[pix] - mean ** 2, 0))
+    std = np.sqrt(np.maximum(s2[pix] / counts[pix] - mean ** 2, 0))  # 0 for a single visit
     np.save(os.path.join(DEV, f"skims_focalplane{tag}_datestd_nside512.npy"), np.column_stack([pix, std]))
-
-    keep = counts[pix] >= MIN_VISITS
-    pix, std = pix[keep], std[keep]
-    print(f"{k.size} visits; {np.count_nonzero(counts)} pixels covered, {pix.size} with >= {MIN_VISITS} visits; "
+    print(f"{k.size} visits; {pix.size} pixels covered ({np.count_nonzero(counts == 1)} with one visit); "
           f"max count {counts.max()}; date std median {np.median(std):.2f} yr, max {std.max():.2f} yr")
+    pix, std = pix[~masked[pix]], std[~masked[pix]]
     who = "thinned" if args.thin else "DECam"
-    plot_skymap(pixels=pix, values=counts[pix], nside=NSIDE, norm="log", vmin=MIN_VISITS, vmax=counts.max(),
+    plot_skymap(extent=EXTENT, pixels=pix, values=counts[pix], nside=NSIDE, norm="log", vmin=1, vmax=counts.max(),
                 xsize=4000, dpi=600, label=f"{who} visits overlapping pixel",
                 out=os.path.join(DEV, f"skims_focalplane{tag}_skymap.png"))
-    plot_skymap(pixels=pix, values=std, nside=NSIDE, vmin=0, vmax=STD_VMAX, xsize=4000, dpi=600,
+    plot_skymap(extent=EXTENT, pixels=pix, values=std, nside=NSIDE, vmin=0, vmax=STD_VMAX, xsize=4000, dpi=600,
                 label=("thinned " if args.thin else "") + "std. dev. of visit dates (yr)",
                 out=os.path.join(DEV, f"skims_focalplane{tag}_datestd_skymap.png"))
+
+    proxy = np.full(pix.size, PM_UNDEFINED)
+    m = std > 0
+    proxy[m] = 1 / (np.sqrt(counts[pix[m]]) * std[m])
+    plot_skymap(extent=EXTENT, pixels=pix, values=proxy, nside=NSIDE, norm="log", vmin=PM_RANGE[0], vmax=PM_RANGE[1],
+                cmap="Spectral_r", xsize=4000, dpi=600, label=("thinned " if args.thin else "") + r"$1/(\sqrt{N}\,\sigma_t)$ (yr$^{-1}$)",
+                out=os.path.join(DEV, f"skims_focalplane{tag}_pmproxy_skymap.png"))
 
 
 if __name__ == "__main__":
