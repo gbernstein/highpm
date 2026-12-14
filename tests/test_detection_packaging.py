@@ -60,18 +60,33 @@ def test_rotate_covariances_to_healpix_frame():
     assert np.isclose(same_center["BEST_DEC_ERR"][0], 0.1)
     assert np.isclose(same_center["BEST_RA_DEC_CORR"][0], 0.3)
 
-    det_with_ellipse = det.copy()
-    det_with_ellipse["ERRAWIN_WORLD"] = 0.3 / 3600.0
-    det_with_ellipse["ERRBWIN_WORLD"] = 0.15 / 3600.0
-    with_ellipse = rotate_covariances_to_healpix_frame(det_with_ellipse, 10.0, -30.0)
-    total_xx = 0.2**2 + 0.3**2
-    total_yy = 0.1**2 + 0.15**2
-    assert np.isclose(with_ellipse["BEST_RA_ERR"][0] ** 2, total_xx)
-    assert np.isclose(with_ellipse["BEST_DEC_ERR"][0] ** 2, total_yy)
-    # PA = 0 ellipse has no off-diagonal; only the GPR term contributes.
-    assert np.isclose(
-        with_ellipse["BEST_RA_DEC_CORR"][0], gpr_cov_before / np.sqrt(total_xx * total_yy)
-    )
+    # ERR*WIN ellipse, PA East of North. At the tangent point xi = East and
+    # eta = North, so the added term must be R diag(a^2, b^2) R^T with the
+    # major axis along (East, North) = (sin PA, cos PA).
+    a, b = 0.3, 0.15
+    for pa_deg in (0.0, 30.0, 45.0, 90.0, 135.0, 180.0):
+        det_with_ellipse = det.copy()
+        det_with_ellipse["ERRAWIN_WORLD"] = a / 3600.0
+        det_with_ellipse["ERRBWIN_WORLD"] = b / 3600.0
+        det_with_ellipse["ERRTHETAWIN_J2000"] = pa_deg
+        with_ellipse = rotate_covariances_to_healpix_frame(det_with_ellipse, 10.0, -30.0)
+        pa = np.radians(pa_deg)
+        major = np.array([np.sin(pa), np.cos(pa)])
+        minor = np.array([np.cos(pa), -np.sin(pa)])
+        ellipse = a**2 * np.outer(major, major) + b**2 * np.outer(minor, minor)
+        total = ellipse + np.array([[0.2**2, gpr_cov_before], [gpr_cov_before, 0.1**2]])
+        assert np.isclose(with_ellipse["BEST_RA_ERR"][0] ** 2, total[0, 0]), pa_deg
+        assert np.isclose(with_ellipse["BEST_DEC_ERR"][0] ** 2, total[1, 1]), pa_deg
+        assert np.isclose(
+            with_ellipse["BEST_RA_DEC_CORR"][0],
+            total[0, 1] / np.sqrt(total[0, 0] * total[1, 1]),
+        ), pa_deg
+    # PA = 0: major axis along North.
+    det_north = det.copy()
+    det_north["ERRAWIN_WORLD"], det_north["ERRBWIN_WORLD"] = a / 3600.0, b / 3600.0
+    north = rotate_covariances_to_healpix_frame(det_north, 10.0, -30.0)
+    assert np.isclose(north["BEST_DEC_ERR"][0] ** 2, 0.1**2 + a**2)
+    assert np.isclose(north["BEST_RA_ERR"][0] ** 2, 0.2**2 + b**2)
 
     ra0_hp, dec0_hp = 13.0, -30.0
     offset = rotate_covariances_to_healpix_frame(det.copy(), ra0_hp, dec0_hp)

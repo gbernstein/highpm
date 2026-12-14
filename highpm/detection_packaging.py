@@ -33,8 +33,12 @@ def _columns(tab):
 def parallax_factors(tab, expnum, ra0, dec0, xi, eta):
     """Exact first-order shift of gnomonic (xi, eta) per unit parallax.
 
-    A star along unit vector s appears along s - parallax * obs; at the tangent
-    point this reduces to position_correction.sky2bestSky's -obs . (e_xi, e_eta).
+    Frame: the gnomonic plane tangent at (ra0, dec0); detectionPacking passes
+    the healpixel center, so the result is in the healpixel plane. A star
+    along unit vector s appears along s - parallax * obs; at the tangent
+    point this reduces to position_correction.sky2bestSky's -obs . (e_xi, e_eta),
+    which positionCorrection evaluates in the exposure plane at the exposure's
+    pointing only.
 
     Parameters
     ----------
@@ -103,8 +107,9 @@ def append_columns(arr, names, data, dtypes):
 def concatenate_detections(detection_files, row_filter=None):
     """Read and stack per-exposure detection files.
 
-    Adds EXPNUM (from the filename) and GPR_RA0/GPR_DEC0 (the GPR tangent
-    point, from the header) to every row.
+    Adds EXPNUM (from the filename) and GPR_RA0/GPR_DEC0 (the header
+    RA0/DEC0: the exposure's pointing, which is the tangent point of the
+    exposure plane the GPR covariance is in) to every row.
 
     Parameters
     ----------
@@ -145,9 +150,11 @@ def concatenate_detections(detection_files, row_filter=None):
 def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     """Total per-detection covariance in the healpixel's (xi, eta) frame.
 
-    Sums the GPR covariance (BEST_*_ERR/CORR, in the GPR frame tangent at
-    GPR_RA0/GPR_DEC0) and the SExtractor ERR*WIN ellipse (local East/North),
-    both rotated with exact gnomonic Jacobians. Overwrites BEST_RA_ERR,
+    Sums the GPR covariance (BEST_*_ERR/CORR, along xi/eta of the exposure
+    plane tangent at GPR_RA0/GPR_DEC0, i.e. the exposure pointing) and the
+    SExtractor ERR*WIN ellipse (true sky: local East/North at the detection),
+    both rotated into the healpixel plane with exact gnomonic Jacobians
+    evaluated at each detection's sky position (BEST_RA, BEST_DEC). Overwrites BEST_RA_ERR,
     BEST_DEC_ERR (arcsec) and BEST_RA_DEC_CORR; drops GPR_RA0, GPR_DEC0 and
     the ERR*WIN columns; removes rows whose result is not finite and positive.
 
@@ -168,16 +175,20 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     dxi_dra, dxi_ddec, deta_dra, deta_ddec = gnomonicJacobian(ra, dec, ra0, dec0)
 
     # ERR*WIN ellipse (a, b, PA) -> East/North covariance, arcsec**2.
+    # ERRTHETAWIN_J2000 is the major axis East of North (SExtractor's
+    # convention, checked on DECam skims against THETA_IMAGE mapped through
+    # the pixmappy WCS), so PA = 0 puts a**2 on North and PA = 90 on East.
+    # A covariance ellipse repeats every 180 deg, hence 2 * PA.
     degree = 3600.0  # in arcsec
     a = detections["ERRAWIN_WORLD"] * degree
     b = detections["ERRBWIN_WORLD"] * degree
-    pa = np.radians(detections["ERRTHETAWIN_J2000"])
+    two_pa = 2.0 * np.radians(detections["ERRTHETAWIN_J2000"])
     ee = a * a - b * b
-    exx = (a * a + b * b + ee * np.cos(pa)) / 2.0
-    eyy = (a * a + b * b - ee * np.cos(pa)) / 2.0
-    exy = ee * np.sin(pa) / 2.0
+    exx = (a * a + b * b - ee * np.cos(two_pa)) / 2.0
+    eyy = (a * a + b * b + ee * np.cos(two_pa)) / 2.0
+    exy = ee * np.sin(two_pa) / 2.0
 
-    # East/North -> healpixel (xi, eta); East = cos(dec) dRA.
+    # Sky East/North at the detection -> healpixel (xi, eta); East = cos(dec) dRA.
     cosdec = np.cos(np.radians(dec))
     j00, j01 = dxi_dra / cosdec, dxi_ddec
     j10, j11 = deta_dra / cosdec, deta_ddec
@@ -186,7 +197,7 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     err_yy = j10 * j10 * exx + 2 * j10 * j11 * exy + j11 * j11 * eyy
     err_xy = j00 * j10 * exx + (j00 * j11 + j01 * j10) * exy + j01 * j11 * eyy
 
-    # GPR (xi, eta) -> healpixel (xi, eta): M = J_healpix @ inv(J_gpr).
+    # Exposure-plane (GPR) (xi, eta) -> healpixel (xi, eta): M = J_healpix @ inv(J_gpr).
     gxi_dra, gxi_ddec, geta_dra, geta_ddec = gnomonicJacobian(
         ra, dec, detections["GPR_RA0"], detections["GPR_DEC0"]
     )
@@ -242,7 +253,7 @@ def healpix_membership_mask(ra, dec, ipix, nside=32, subside=16):
     Parameters
     ----------
     ra, dec : array of float
-        Deg.
+        True sky coordinates, deg.
     ipix : int
         RING-ordered healpixel at `nside`.
     nside, subside : int
@@ -370,7 +381,8 @@ def exposure_radec(tab):
     -------
     expnum : np.ndarray of int64
     ra, dec : np.ndarray of float64
-        Deg.
+        Pointing in true sky coordinates, deg. This is also the tangent point
+        of the exposure's GPR plane (position_corrected header RA0/DEC0).
     """
     col = _columns(tab)
     expnum = np.array(tab[col["expnum"]], dtype="i8")
@@ -396,7 +408,7 @@ def get_exposures_near_healpix(ipix, ra, dec, expnums, nside=32):
     ipix : int
         RING healpixel.
     ra, dec : array of float
-        Exposure pointings, deg.
+        Exposure pointings, true sky coordinates, deg.
     expnums : array of int
     nside : int
 

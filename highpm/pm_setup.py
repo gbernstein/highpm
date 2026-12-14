@@ -13,7 +13,9 @@ from .pmfit import fit5d
 # Only the columns clean_cat + the modest/fast fitters (pmfit.fit5d/err2cov)
 # actually touch. Reading just these avoids loading/copying the full ~1 GB
 # detection catalog. FLAGS/IMAFLAGS_ISO/TRAP_FLAG are the extras clean_cat
-# needs on top of the fit columns.
+# needs on top of the fit columns. What each is used for, and where it comes
+# from, is listed in the scripts/detectionPacking.py docstring; keep the two
+# in step.
 PM_COLUMNS = [
     "XI", "ETA", "MJD", "PAR_XI", "PAR_ETA", "EXPNUM",
     "BEST_RA", "BEST_DEC", "BEST_RA_ERR", "BEST_DEC_ERR", "BEST_RA_DEC_CORR", "BAND",
