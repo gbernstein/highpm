@@ -130,3 +130,7 @@ dmypy.json
 
 #FITS files
 *.fits
+
+# Sphinx docs
+docs/_build/
+docs/generated/
