@@ -1,123 +1,91 @@
 """Pack per-exposure detections into one cleaned catalog per healpixel.
 
-Usage
------
-python scripts/detectionPacking.py --exposures-file delveExposures.hdf5 \\
-    --detection-path PositionCorrected/ --output-path HealpixDetectionCatalog/ \\
-    --healpix 9413
+Usage::
+
+    python scripts/detectionPacking.py --exposures-file delveExposures.hdf5 \\
+        --detection-path PositionCorrected/ --output-path HealpixDetectionCatalog/ \\
+        --healpix 9413
 
 Frames
 ------
-Every position-like quantity below is tagged with the frame it is in. xi
-points East and eta North in both gnomonic planes.
-    [sky]  true sky coordinates: RA, Dec in deg, or offsets along local East
-           and North at the detection itself
-    [exp]  gnomonic plane tangent at the exposure's pointing. This is the GPR
-           frame: the GPR code projects each exposure about the exposure
-           table's pointing, and positionCorrection copies that point into its
-           header RA0/DEC0 (checked equal to the table's 'pole' on real files)
-    [hp]   gnomonic plane tangent at the healpixel center (the output header's
-           ra0/dec0). The PM fit runs in this frame.
-    [pix]  CCD pixel coordinates
-This script converts [sky] and [exp] quantities into [hp]; nothing it writes
-is left in [exp].
+Position-like columns are tagged with their frame; xi is East, eta North.
+
+- **sky**: true RA/Dec (deg), or local East/North offsets at the detection.
+- **exp**: gnomonic plane tangent at the exposure pointing (input header
+  RA0/DEC0, equal to the exposure table's pointing). This is the GPR frame.
+- **hp**: gnomonic plane tangent at the healpixel center (output header
+  ra0/dec0). The PM fit runs here; nothing written is left in exp.
 
 Inputs
 ------
---exposures-file : pixmappy exposure table (FITS or HDF5), case-insensitive
-    expnum            joins exposures to detection files
-    ra, dec | pole    [sky] pointing; keeps exposures pointed in the healpixel
-                      or one of its 8 neighbours
-    obsicrs           observatory position (AU, ICRS 3-vector, not a projection)
-                      -> PAR_XI, PAR_ETA
+``--exposures-file``: pixmappy exposure table (FITS or HDF5; column names
+case-insensitive): ``expnum``; the sky pointing ``ra, dec`` or ``pole``, to
+keep exposures pointed in the healpixel or its 8 neighbours; and ``obsicrs``
+(AU, ICRS 3-vector) for the parallax factors.
 
---detection-path/position_corrected_<EXPNUM>.fits : positionCorrection output.
-    EXPNUM is taken from the filename. The columns fall into four groups:
+``--detection-path/position_corrected_<EXPNUM>.fits``: `positionCorrection`
+output, EXPNUM from the filename. Read here:
 
-    (a) Read by this script
-        header RA0, DEC0     [sky] tangent point of the [exp] plane (the
-                             exposure pointing); used to rotate the GPR
-                             covariance out of [exp]
-        BEST_RA, BEST_DEC    [sky] deg, GPR-corrected position; healpixel +
-                             border cut; projected -> XI, ETA [hp]
-        BEST_RA_ERR, BEST_DEC_ERR, BEST_RA_DEC_CORR
-                             [exp] GPR covariance (arcsec) along xi/eta of the
-                             exposure plane, not RA/Dec despite the names;
-                             rows need both errors > 0
-        ERRAWIN_WORLD, ERRBWIN_WORLD, ERRTHETAWIN_J2000
-                             [sky] SExtractor error ellipse (deg, deg, PA deg
-                             East of North) at the detection; added to the
-                             covariance and then dropped
-        FLUX_PSF, FLUXERR_PSF  S/N >= --snr-threshold
-        MJD                  rows need MJD > 0 (old files have -1)
-        DRA_DCOLOR, DDEC_DCOLOR
-                             [sky] d(RA)/d(colour), d(Dec)/d(colour) in deg/mag;
-                             d(RA) is in RA degrees, not multiplied by cos(Dec);
-                             projected -> DXI_DCOLOR, DETA_DCOLOR [hp]
-    (b) Not read here, but must be present because the PM code needs them
-        BAND, COLOR, COLOR_SOURCE, FLAGS, IMAFLAGS_ISO, SPREAD_MODEL,
-        SPREADERR_MODEL, and optionally TRAP_FLAG (see Output)
-    (c) Must exist, but their values are ignored and replaced here
-        PAR_XI, PAR_ETA      [exp] parallax factors, evaluated only at the
-                             exposure's tangent point
-    (d) Everything else is copied to the output unused (see Output)
+====================================  =====  ===================================
+Column                                Frame  Use here
+====================================  =====  ===================================
+header RA0, DEC0                      sky    tangent point of exp
+BEST_RA, BEST_DEC (deg)               sky    healpixel + border cut; -> XI, ETA
+BEST_{RA,DEC}_ERR, BEST_RA_DEC_CORR   exp    GPR covariance (arcsec); errors > 0
+ERR{A,B}WIN_WORLD, ERRTHETAWIN_J2000  sky    error ellipse, PA East of North;
+                                             added to covariance, then dropped
+FLUX_PSF, FLUXERR_PSF                        S/N >= ``--snr-threshold``
+MJD                                          MJD > 0 (old files have -1)
+DRA_DCOLOR, DDEC_DCOLOR (deg/mag)     sky    -> DXI_DCOLOR, DETA_DCOLOR; d(RA)
+                                             is not multiplied by cos(Dec)
+PAR_XI, PAR_ETA                       exp    must exist; values replaced
+====================================  =====  ===================================
+
+Not read here but required by the PM code: BAND, COLOR, COLOR_SOURCE, FLAGS,
+IMAFLAGS_ISO, SPREAD_MODEL, SPREADERR_MODEL, and optionally TRAP_FLAG. Any
+other column is copied through.
 
 Output
 ------
---output-path/cleaned_detections_hpNNNNN.fits
-    Rows: detections in the healpixel plus a ~6.9' border, so neighbouring
-    healpixels overlap.
+``--output-path/cleaned_detections_hpNNNNN.fits``: detections in the
+healpixel plus a border one sub-pixel wide (~6.9'), so neighbouring healpixels overlap. Header
+``ra0, dec0`` (sky, healpixel center) is read downstream; ``nside, subside``
+are not. The PM code (`PM`, `fastChecks`) reads only
+`pm_setup.PM_COLUMNS`:
 
-    Header
-        ra0, dec0            [sky] healpixel center = tangent point of [hp];
-                             read by PM.py, fastChecks.py and fake injection
-        nside, subside       informational, not read downstream
+===================================  =====  ========  =================================
+Column                               Frame  Source    Read by
+===================================  =====  ========  =================================
+XI, ETA (deg)                        hp     new       linking, fit, isolated-exp. cut,
+                                                      fakes
+MJD                                         input     epochs, seasons, thinning, fakes
+PAR_XI, PAR_ETA (AU)                 hp     replaced  fit; exact at each XI, ETA
+BEST_{RA,DEC}_ERR, BEST_RA_DEC_CORR  hp     replaced  fit weights, thinning rank
+DXI_DCOLOR, DETA_DCOLOR (deg/mag)    hp     new       fit colour term
+COLOR, COLOR_SOURCE                         input     fixed vs fitted colour
+                                                      (COLOR_SOURCE -1 = default)
+EXPNUM                                      new       fit, thinning, isolated-exp. cut,
+                                                      fakes
+BAND                                        input     star/galaxy class, band counts,
+                                                      fakes
+BEST_RA, BEST_DEC (deg)              sky    input     exclusion regions only
+FLAGS, IMAFLAGS_ISO                         input     FLAGS < 4, IMAFLAGS_ISO == 0
+SPREAD_MODEL, SPREADERR_MODEL               input     star/galaxy class
+TRAP_FLAG                                   input     trap cut; False if absent
+===================================  =====  ========  =================================
 
-    Columns read by the PM code (PM.py and fastChecks.py, via
-    pm_setup.read_pm_cat, which reads only pm_setup.PM_COLUMNS).
-    "new" = computed here, "replaced" = input column overwritten here,
-    "input" = copied unchanged:
-        XI, ETA              [hp] deg. new: linking (modest/fast), fit
-                             positions, isolated-exposure cut
-        MJD                  input: fit epochs, season counts, monthly
-                             exposure thinning
-        PAR_XI, PAR_ETA      [hp] AU. replaced: exact parallax shift at each
-                             detection's own (XI, ETA), not just at the
-                             tangent point
-        BEST_RA_ERR, BEST_DEC_ERR, BEST_RA_DEC_CORR
-                             [hp] arcsec. replaced: [exp] GPR covariance
-                             rotated into [hp] plus the [sky] ERR*WIN ellipse
-                             rotated into [hp]. Along XI/ETA, not RA/Dec,
-                             despite the names. Fit weights, thinning rank
-        DXI_DCOLOR, DETA_DCOLOR
-                             [hp] deg/mag. new: colour term in the fit
-        COLOR, COLOR_SOURCE  input: fixed vs fitted colour in the fit
-                             (COLOR_SOURCE -1 = default colour)
-        EXPNUM               new: one detection per exposure per star,
-                             thinning, isolated-exposure cut
-        BAND                 input: single-epoch star/galaxy class
-                             (clean_cat), per-band counts in output
-        BEST_RA, BEST_DEC    [sky] deg. input: exclusion regions only
-                             (clean_cat, which projects about each region's
-                             own center)
-        FLAGS, IMAFLAGS_ISO  input: clean_cat FLAGS < 4, IMAFLAGS_ISO == 0
-        SPREAD_MODEL, SPREADERR_MODEL
-                             input: clean_cat star/galaxy cut
-        TRAP_FLAG            input: clean_cat charge-trap cut; optional,
-                             treated as False when absent
-    Fake injection (fake_detections.generate_fake_detections) also reads
-    EXPNUM, MJD, BAND and XI, ETA [hp].
-
-    Written but not read by any downstream code:
-        ID (row index; the PM output refers to detections by row number),
-        OBJECT_NUMBER, CCDNUM, ALPHAWIN_J2000 and DELTAWIN_J2000 [sky],
-        XWIN_IMAGE, YWIN_IMAGE, NEW_XWIN_IMAGE and NEW_YWIN_IMAGE [pix],
-        FLUX_PSF, FLUXERR_PSF, FLUX_AUTO, FLUXERR_AUTO,
-        DRA_DCOLOR and DDEC_DCOLOR [sky], TRAP_SHIFT_MAS.
+"new" = computed here, "replaced" = input column overwritten, "input" =
+copied unchanged, "fakes" = `fake_detections.generate_fake_detections`. The
+error columns are along XI/ETA (total GPR + ERR*WIN), not RA/Dec, despite
+their names. Written but not read by the pipeline (``highpm/``, ``scripts/``;
+some ``dev/`` diagnostics use OBJECT_NUMBER, CCDNUM): ID (row index; the PM output refers to
+rows by number), OBJECT_NUMBER, CCDNUM, ALPHAWIN/DELTAWIN_J2000 (sky),
+XWIN/YWIN_IMAGE and NEW_XWIN/YWIN_IMAGE (pixels), FLUX_PSF, FLUXERR_PSF,
+FLUX_AUTO, FLUXERR_AUTO, DRA/DDEC_DCOLOR (sky), TRAP_SHIFT_MAS.
 
 Notes
 -----
-positionCorrection keeps ALPHAWIN/DELTAWIN_J2000 only when its GPR-skim ID
+`positionCorrection` keeps ALPHAWIN/DELTAWIN_J2000 only when its GPR-skim ID
 match succeeds. A mix of the two schemas in one healpixel breaks the concatenate.
 """
 

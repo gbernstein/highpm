@@ -19,6 +19,10 @@ TRAP_SHIFT_FLAG_MAS = 3.0  # flag detections whose pixmappy charge trap shift ex
 
 
 def loadSkim(filename):
+    """Read the skim columns `positionCorrection` uses (its docstring says
+    what each is for).
+    ALPHAWIN/DELTAWIN_J2000 are true sky (deg); XWIN/YWIN_IMAGE are 1-indexed
+    CCD pixels; the ERR*WIN ellipse is true sky (PA East of North)."""
     if not os.path.exists(filename):
         raise FileNotFoundError(f"File {filename} does not exist.")
 
@@ -82,6 +86,13 @@ def _readGPRFile(filename):
 
 
 def loadGPR(filename):
+    """GPR catalog -> join keys, corrected position, covariance and colour.
+
+    NEW_RA/NEW_DEC is the GPR's ``new_rd``, true sky (deg): ``xieta -
+    uv_model`` projected back to the sky about the header RA0/DEC0, which is
+    the exposure pointing. BEST_RA_ERR/BEST_DEC_ERR/BEST_RA_DEC_CORR come from
+    ``cov_model``, along xi/eta of that exposure plane in arcsec, not RA/Dec.
+    """
     if not os.path.exists(filename):
         raise FileNotFoundError(f"File {filename} does not exist.")
 
@@ -205,7 +216,7 @@ def getGPRFile(expnum, gprPath="./"):
 
 
 def matchGPRToSkimByPosition(gprData, skimData, tolerance=POSITION_MATCH_TOLERANCE):
-    """Fallback for matchGPRToSkim: match by RA/Dec (mutual nearest neighbor,
+    """Fallback for `matchGPRToSkim`: match by RA/Dec (mutual nearest neighbor,
     arcsec tolerance) instead of by (OBJECT_NUMBER, CCDNUM) id."""
     ra1, dec1 = gprData["NEW_RA"], gprData["NEW_DEC"]
     ra2, dec2 = skimData["ALPHAWIN_J2000"], skimData["DELTAWIN_J2000"]
@@ -262,6 +273,16 @@ def matchGPRToSkim(gprData, skimData):
 
 
 def sky2bestSky(matchedSkimGPRData, expnum, ra0, dec0, colorU=0.0, colorV=0.0):
+    """Add MJD, parallax, colour-derivative, pixel and trap columns.
+
+    ra0, dec0 is the GPR tangent point (the exposure pointing); colorU, colorV
+    the GPR exposure's linear colour term (arcsec/mag in that exposure plane).
+    Frames of the new columns: BEST_RA/BEST_DEC true sky (deg, copied from
+    NEW_RA/NEW_DEC); DRA_DCOLOR/DDEC_DCOLOR true sky (deg/mag, RA not
+    multiplied by cos(Dec)); PAR_XI/PAR_ETA the exposure plane at its tangent
+    point only (AU); NEW_XWIN/YWIN_IMAGE 1-indexed CCD pixels.
+    $DES_EXPOSURES must be the HDF5 exposure table.
+    """
     maps = pm.DelveMaps()
 
     # delveExposures.hdf5 is an astropy Table dumped to a single compound dataset.
@@ -423,6 +444,12 @@ def sky2bestSky(matchedSkimGPRData, expnum, ra0, dec0, colorU=0.0, colorV=0.0):
 
 
 def process_exposure(expnum, skimsPath, gprPath, outputPath):
+    """Position-correct one exposure: `loadSkim` + `loadGPR`, join them with
+    `matchGPRToSkim`, add columns with `sky2bestSky`, and write
+    ``position_corrected_<EXPNUM:08d>.fits`` to outputPath. Columns and frames
+    are listed in the `positionCorrection` docstring. Returns None; an
+    exposure without a GPR file, exposure-table entry or WCS is skipped, but
+    a missing skim file raises FileNotFoundError."""
     print(f"Processing exposure number: {expnum}")
 
     skimFile = getSkimFile(expnum, skimsPath)
@@ -435,7 +462,7 @@ def process_exposure(expnum, skimsPath, gprPath, outputPath):
     print(f"Skim file: {skimFile}")
     print(f"GPR file: {gprFile}")
 
-    skimData, skimHeader = loadSkim(skimFile)
+    skimData, _ = loadSkim(skimFile)
     gprData, gprHeader = loadGPR(gprFile)
 
     joinedSkimGPRData = matchGPRToSkim(gprData, skimData)

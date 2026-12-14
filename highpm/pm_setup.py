@@ -1,5 +1,5 @@
 """Catalog reading, config validation and fitter construction shared by the
-main PM run (scripts/PM.py) and the fast checker (scripts/fastChecks.py), so
+main PM run (`PM`) and the fast checker (`fastChecks`), so
 the two can't drift apart in what detections they use or how they fit them."""
 
 from functools import partial
@@ -10,12 +10,12 @@ import numpy.lib.recfunctions as rfn
 
 from .pmfit import fit5d
 
-# Only the columns clean_cat + the modest/fast fitters (pmfit.fit5d/err2cov)
-# actually touch. Reading just these avoids loading/copying the full ~1 GB
-# detection catalog. FLAGS/IMAFLAGS_ISO/TRAP_FLAG are the extras clean_cat
-# needs on top of the fit columns. What each is used for, and where it comes
-# from, is listed in the scripts/detectionPacking.py docstring; keep the two
-# in step.
+#: Detection-catalog columns `read_pm_cat` reads: only those `clean_cat` and
+#: the modest/fast fitters (`pmfit.fit5d`, `pmfit.err2cov`) touch, so the full
+#: ~1 GB catalog is never loaded. FLAGS/IMAFLAGS_ISO/TRAP_FLAG are the extras
+#: `clean_cat` needs on top of the fit columns. What each is used for, and
+#: where it comes from, is listed in the `detectionPacking` docstring; keep
+#: the two in step.
 PM_COLUMNS = [
     "XI", "ETA", "MJD", "PAR_XI", "PAR_ETA", "EXPNUM",
     "BEST_RA", "BEST_DEC", "BEST_RA_ERR", "BEST_DEC_ERR", "BEST_RA_DEC_CORR", "BAND",
@@ -38,6 +38,8 @@ FIT_KEYS = (
 
 
 def read_pm_cat(path):
+    """Read `PM_COLUMNS` from a cleaned detection catalog (TRAP_FLAG defaults
+    to False when absent), packed so real and injected catalogs concatenate."""
     # Force column order (fitsio returns file order) and pack so the detections
     # and injection arrays share an identical dtype for np.concatenate.
     # TRAP_FLAG is absent from pre-reprocessing catalogs and from fake-star

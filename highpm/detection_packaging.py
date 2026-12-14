@@ -1,4 +1,4 @@
-"""Helpers for scripts/detectionPacking.py: gather per-exposure detections into
+"""Helpers for `detectionPacking`: gather per-exposure detections into
 one healpixel catalog in the healpixel's own gnomonic (xi, eta) frame."""
 
 import os
@@ -33,17 +33,17 @@ def _columns(tab):
 def parallax_factors(tab, expnum, ra0, dec0, xi, eta):
     """Exact first-order shift of gnomonic (xi, eta) per unit parallax.
 
-    Frame: the gnomonic plane tangent at (ra0, dec0); detectionPacking passes
+    Frame: the gnomonic plane tangent at (ra0, dec0); `detectionPacking` passes
     the healpixel center, so the result is in the healpixel plane. A star
     along unit vector s appears along s - parallax * obs; at the tangent
-    point this reduces to position_correction.sky2bestSky's -obs . (e_xi, e_eta),
-    which positionCorrection evaluates in the exposure plane at the exposure's
+    point this reduces to `position_correction.sky2bestSky`'s -obs . (e_xi, e_eta),
+    which `positionCorrection` evaluates in the exposure plane at the exposure's
     pointing only.
 
     Parameters
     ----------
     tab : np.ndarray
-        Exposure table (read_exposure_table) with 'expnum' and 'obsicrs' (AU, 3-vector).
+        Exposure table (`read_exposure_table`) with 'expnum' and 'obsicrs' (AU, 3-vector).
     expnum : array of int
         Per-detection exposure number; every value must be in `tab`.
     ra0, dec0 : float
@@ -161,7 +161,7 @@ def rotate_covariances_to_healpix_frame(detections, ra0, dec0):
     Parameters
     ----------
     detections : np.ndarray
-        Output of concatenate_detections.
+        Output of `concatenate_detections`.
     ra0, dec0 : float
         Healpixel center, deg.
 
@@ -307,7 +307,7 @@ def exclusion_region_mask(ra, dec, regions):
     ra, dec : array of float
         Deg.
     regions : list of dict
-        From load_exclusion_regions.
+        From `load_exclusion_regions`.
 
     Returns
     -------
@@ -373,7 +373,7 @@ def exposure_radec(tab):
     Parameters
     ----------
     tab : np.ndarray
-        Exposure table (read_exposure_table). Needs 'expnum' and either
+        Exposure table (`read_exposure_table`). Needs 'expnum' and either
         'ra'/'dec' (old y6a1 FITS) or 'pole' = [ra, dec] (pixmappy v2 HDF5).
         Case-insensitive.
 
@@ -396,7 +396,7 @@ def exposure_radec(tab):
 
 
 def load_exposure_radec(path):
-    """exposure_radec on read_exposure_table(path)."""
+    """`exposure_radec` on `read_exposure_table` (path)."""
     return exposure_radec(read_exposure_table(path))
 
 
